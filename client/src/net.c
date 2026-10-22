@@ -195,7 +195,7 @@ int json_str(const char *json, const char *key, char *out, size_t outlen)
         p++;
     if (*p++ != '"')
         return -1;
-    while (*p && *p != '"' && n + 4 < outlen) {
+    while (*p && *p != '"' && n + 1 < outlen) {
         unsigned c = (unsigned char)*p++;
         if (c == '\\') {
             c = (unsigned char)*p++;
@@ -217,6 +217,8 @@ int json_str(const char *json, const char *key, char *out, size_t outlen)
                         p += 6;
                     }
                 }
+                if (n + 5 > outlen) /* no room for a whole character (up to 4 bytes) */
+                    break;
                 if (u < 0x80)
                     out[n++] = u;
                 else if (u < 0x800) {
