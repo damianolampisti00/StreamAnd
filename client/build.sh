@@ -7,6 +7,7 @@
 #   --install   copy the .bar to a rooted phone over SSH and install it with
 #               tools/installbar.sh. Needs PHONE_IP and SSH_KEY (the phone's
 #               root key); without root, install the .bar with DBBT instead.
+#               SSH_OPTS adds options of your own (e.g. a known_hosts file).
 #
 # Needs the BlackBerry 10 Native SDK 10.3.1 (see env.sh) and a Java runtime
 # for the packager (the SDK's own JRE is used when present).
@@ -62,7 +63,7 @@ echo "Created $BAR"
 # BB10's sshd only speaks these old algorithms
 SSH=(ssh -i "$SSH_KEY" -o HostKeyAlgorithms=ssh-rsa -o PubkeyAcceptedAlgorithms=ssh-rsa
      -o KexAlgorithms=diffie-hellman-group14-sha1 -o Ciphers=aes128-cbc -o MACs=hmac-sha1
-     -o ConnectTimeout=10 root@$PHONE_IP)
+     -o ConnectTimeout=10 $SSH_OPTS root@$PHONE_IP)
 DL=/accounts/1000/shared/downloads
 name=$(basename "$BAR")
 "${SSH[@]}" "cat > $DL/$name" < "$BAR"
