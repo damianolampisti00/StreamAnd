@@ -1,0 +1,14 @@
+[Unit]
+Description=StreamAnd Android device service
+After=streamand-hub.service
+
+[Service]
+# options: streamand android --help (e.g. --idle, --keep-screen-on)
+ExecStart=%h/.local/share/streamand/venv/bin/streamand android
+Restart=on-failure
+RestartSec=5
+# give it time to restore the device's display settings
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

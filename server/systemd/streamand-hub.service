@@ -1,0 +1,11 @@
+[Unit]
+Description=StreamAnd hub (phones connect here, TCP 3970)
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/share/streamand/venv/bin/streamand hub
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

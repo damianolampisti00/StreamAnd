@@ -1,0 +1,37 @@
+# build output
+client/out/
+*.bar
+*.o
+
+# Python
+__pycache__/
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# secrets and state: never commit (server data lives in ~/.local/share/streamand)
+hub_keys
+remote_token
+*_token
+device_state.json
+volume_state
+streamand.conf
+client.log
+*.pem.key
+*.key
+id_rsa*
+
+# third-party downloads
+deps/
+*.apk
+scrcpy-server*
+opus-*/
+*.tar.gz
+
+# backups and dumps
+*.bak*
+*.3ds
+*.cia
+*.iso

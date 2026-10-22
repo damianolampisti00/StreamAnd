@@ -1,0 +1,11 @@
+[Unit]
+Description=StreamAnd bridge (WebSocket for a tunnel, 127.0.0.1:3971)
+After=streamand-hub.service
+
+[Service]
+ExecStart=%h/.local/share/streamand/venv/bin/streamand bridge
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

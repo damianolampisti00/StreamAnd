@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Where StreamAnd keeps its files, and the few user-facing texts.
+
+Directories (XDG, each overridable from the environment):
+  STREAMAND_DATA    secrets and state     ~/.local/share/streamand
+  STREAMAND_CONFIG  profiles and routes   ~/.config/streamand
+  XDG_RUNTIME_DIR   hand-over sockets     /run/user/<uid>
+"""
+import os
+import time
+
+HOME = os.path.expanduser('~')
+DATA = os.environ.get('STREAMAND_DATA') or os.path.join(
+    os.environ.get('XDG_DATA_HOME') or os.path.join(HOME, '.local', 'share'), 'streamand')
+CONFIG = os.environ.get('STREAMAND_CONFIG') or os.path.join(
+    os.environ.get('XDG_CONFIG_HOME') or os.path.join(HOME, '.config'), 'streamand')
+RUNTIME = os.environ.get('XDG_RUNTIME_DIR') or '/tmp'
+
+KEYS_FILE = os.path.join(DATA, 'hub_keys')          # one line per phone app
+REMOTE_TOKEN = os.path.join(DATA, 'remote_token')   # the bridge's bearer token
+DEVICE_STATE = os.path.join(DATA, 'device_state.json')  # settings to restore
+VOLUME_STATE = os.path.join(DATA, 'volume_state')
+DEPS = os.path.join(DATA, 'deps')                    # scrcpy-server, sndcpy.apk
+PROFILES = os.path.join(CONFIG, 'profiles.json')
+ROUTES = os.path.join(CONFIG, 'routes.json')
+ANDROID_SOCK = os.path.join(RUNTIME, 'streamand-android.sock')
+
+HUB_PORT = int(os.environ.get('STREAMAND_PORT', '3970'))
+BRIDGE_PORT = int(os.environ.get('STREAMAND_BRIDGE_PORT', '3971'))
+LANG = os.environ.get('STREAMAND_LANG', 'en')[:2]
+
+TEXTS = {
+    'en': {
+        'denied': 'Access denied',
+        'denied_why': ['Missing or wrong key', '(hubkey= in data/streamand.conf).'],
+        'no_service': 'Service "{0}" is not running.',
+        'no_profile': ['App "{0}" is not configured', 'in profiles.json on the server.'],
+        'starting': 'Starting {0}…',
+        'no_device': ['The Android device does not answer.', 'Is it connected and switched on?'],
+        'error': 'Error',
+    },
+    'it': {
+        'denied': 'Accesso negato',
+        'denied_why': ['Chiave mancante o errata', '(hubkey= in data/streamand.conf).'],
+        'no_service': 'Servizio "{0}" non attivo.',
+        'no_profile': ['App "{0}" non configurata', 'in profiles.json sul server.'],
+        'starting': 'Avvio di {0}…',
+        'no_device': ['Il dispositivo Android non risponde.', 'È collegato e acceso?'],
+        'error': 'Errore',
+    },
+}
+
+
+def text(key, *args):
+    t = TEXTS.get(LANG, TEXTS['en']).get(key) or TEXTS['en'][key]
+    if isinstance(t, list):
+        return [line.format(*args) for line in t]
+    return t.format(*args)
+
+
+def log(*a):
+    print(time.strftime('%H:%M:%S'), *a, flush=True)
+
+
+def private_file(path, content):
+    """write a file only the owner can read (secrets)"""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        f.write(content)
