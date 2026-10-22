@@ -29,8 +29,32 @@ AUTH_SKEW = 600          # s of clock difference accepted
 AUTH_WAIT = 3            # s for the first message
 ROUTE_WAIT = 0.5         # s for ROUTE after AUTH
 MAX_CONNECTIONS = 16     # phones being checked or refused at the same time
+FAIL_LIMIT, FAIL_WINDOW = 5, 60  # refusals per address before it is ignored for a while
+# connections from these addresses came through the bridge (away from home);
+# the bridge itself is never rate-limited: its bearer token is checked first
+BRIDGE_PEERS = {'127.0.0.1', '::1', '::ffff:127.0.0.1'} | {
+    a.strip() for a in os.environ.get('STREAMAND_BRIDGE_PEERS', '').split(',') if a.strip()}
 _seen_nonces, _nonce_lock = {}, threading.Lock()
 _slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+_fails, _fails_lock = {}, threading.Lock()
+
+
+def note_failure(addr):
+    with _fails_lock:
+        _fails.setdefault(addr, []).append(time.monotonic())
+
+
+def too_many_failures(addr):
+    """an address refused FAIL_LIMIT times within FAIL_WINDOW s"""
+    if addr in BRIDGE_PEERS:
+        return False
+    with _fails_lock:
+        now = time.monotonic()
+        for a in list(_fails):
+            _fails[a] = [t for t in _fails[a] if t > now - FAIL_WINDOW]
+            if not _fails[a]:
+                del _fails[a]
+        return len(_fails.get(addr, ())) >= FAIL_LIMIT
 
 
 def load_routes():
@@ -109,35 +133,23 @@ class Conn:
             self.buf += data
 
     def hand_over(self, name, path):
-        """1 + early bytes, or 2 + u8 n + profile + early bytes"""
-        _, _, profile = name.partition(':')
+        """3 · u8 flags (bit 0: came through the bridge) · u8 n · profile ·
+        early bytes"""
+        profile = name.partition(':')[2].encode()
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             s.connect(path)
-            head = b'\x02' + bytes([len(profile)]) + profile.encode() if profile else b'\x01'
+            head = b'\x03' + bytes([1 if self.addr in BRIDGE_PEERS else 0, len(profile)]) + profile
             socket.send_fds(s, [head + self.buf], [self.c.fileno()])
         finally:
             s.close()
 
-    def linger(self, secs):
-        """close gently after a notice: closing with unread bytes (the
-        phone's ROUTE, CAPS...) sends a reset, and the phone may lose the
-        notice; so stop writing and read until the phone goes or secs pass"""
-        try:
-            self.c.shutdown(socket.SHUT_WR)
-            end = time.monotonic() + secs
-            while time.monotonic() < end:
-                self.c.settimeout(max(end - time.monotonic(), 0.01))
-                if not self.c.recv(4096):
-                    break
-        except OSError:
-            pass
-
     def deny(self, why):
         log(self.addr, 'denied:', why)
+        note_failure(self.addr)
         time.sleep(2)  # slows down guessing
         proto.notice(self.c, text('denied'), text('denied_why'))
-        self.linger(5)  # long enough to read it; the phone retries after
+        proto.close_gently(self.c, 5)  # long enough to read it; the phone retries after
 
     def run(self):
         msg = self.next_msg(time.monotonic() + AUTH_WAIT)
@@ -167,7 +179,7 @@ class Conn:
         except OSError as e:
             log(self.addr, 'route', name, 'failed:', e)
             proto.notice(self.c, text('error'), [text('no_service', service)])
-            self.linger(5)
+            proto.close_gently(self.c, 5)
             return
         log(self.addr, 'routed to', name)
 
@@ -193,6 +205,10 @@ def main(port=HUB_PORT, host='::'):
         '| routes', ', '.join(sorted(routes)), '| default', default)
     while True:
         c, addr = ls.accept()
+        if too_many_failures(addr[0]):
+            log(addr[0], 'ignored: refused too often')
+            c.close()
+            continue
         if not _slots.acquire(blocking=False):
             log(addr[0], 'refused: too many connections')
             c.close()

@@ -46,6 +46,8 @@ sh server/scripts/fetch-deps.sh           # scrcpy-server 4.1 + sndcpy, verifica
 `adb` della distribuzione (Arch: `android-tools`, Debian/Ubuntu: `adb`).
 Collega il dispositivo Android, accetta la richiesta di debug USB con
 "Consenti sempre" e controlla che `adb devices` lo mostri come `device`.
+Con più dispositivi collegati aggiungi `--serial <id>` a `streamand android`
+nell'unità.
 
 Descrivi le app in `~/.config/streamand/profiles.json` (parti da
 `server/profiles.example.json`):

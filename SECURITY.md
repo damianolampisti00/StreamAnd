@@ -9,7 +9,8 @@ key like the device's unlock code.
 - Every connection must authenticate with a per-app key (HMAC-SHA256 over a
   timestamp and a random nonce; the secret never travels). The hub refuses
   wrong keys, replays and clocks more than 10 minutes off, and a key only
-  opens the routes (app profiles) it was made for.
+  opens the routes (app profiles) it was made for. An address refused 5
+  times within 60 s is ignored for a while.
 - The protocol carries no shell or `adb` commands: a client can only touch,
   type, paste, go Back/Home and bring the configured app to the front.
 - At the end of a session the app is force-stopped (unless the profile says

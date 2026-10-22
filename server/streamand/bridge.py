@@ -38,7 +38,9 @@ def load_token():
 
 
 def make_app(token, hub_port):
-    current = {'task': None}  # the session being served: a new one replaces it
+    # Every WebSocket gets its own hub connection. (One session for the whole
+    # bridge, replaced by each new one, allowed a single remote phone; a phone
+    # reconnecting is now replaced by the Android service, as on the LAN.)
 
     async def handle(request):
         peer = request.headers.get('CF-Connecting-IP') or request.remote
@@ -58,11 +60,6 @@ def make_app(token, hub_port):
             return ws
         writer.get_extra_info('socket').setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         log('client', peer, 'connected')
-
-        me = asyncio.current_task()
-        if current['task'] and not current['task'].done():
-            current['task'].cancel()
-        current['task'] = me
         up_bytes = down_bytes = 0
 
         async def up():  # phone -> hub
@@ -70,6 +67,7 @@ def make_app(token, hub_port):
             async for msg in ws:
                 if msg.type == WSMsgType.BINARY:
                     writer.write(msg.data)
+                    await writer.drain()  # backpressure: don't queue without limit
                     up_bytes += len(msg.data)
                 elif msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
                     break
@@ -87,8 +85,6 @@ def make_app(token, hub_port):
         tasks = [asyncio.ensure_future(up()), asyncio.ensure_future(down())]
         try:
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        except asyncio.CancelledError:
-            log('client', peer, 'replaced by a new connection')
         finally:
             for t in tasks:
                 t.cancel()

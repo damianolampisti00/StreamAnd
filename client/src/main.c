@@ -1718,6 +1718,7 @@ int main(int argc, char **argv)
     (void)argc;
     (void)argv;
 
+    rename("data/client.log", "data/client.log.1"); /* the last run's log survives a crash */
     g_log = fopen("data/client.log", "w");
     read_config();
     logmsg("StreamAnd client, server %s:%d, route %s\n", g_host[0] ? g_host : "(none)", g_port, g_route);

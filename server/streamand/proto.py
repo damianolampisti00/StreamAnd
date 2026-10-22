@@ -3,7 +3,9 @@
 messages `u32 len · u8 type · payload` (len counts the type byte too)."""
 import io
 import os
+import socket
 import struct
+import time
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -55,6 +57,22 @@ def font(size):
         return ImageFont.load_default(size)
     except TypeError:  # Pillow < 10.1
         return ImageFont.load_default()
+
+
+def close_gently(c, secs):
+    """after a notice: stop writing and read until the phone goes or secs
+    pass. Closing with unread bytes (ROUTE, CAPS...) sends a reset, and the
+    phone may lose the notice."""
+    try:
+        c.shutdown(socket.SHUT_WR)
+        end = time.monotonic() + secs
+        while time.monotonic() < end:
+            c.settimeout(max(end - time.monotonic(), 0.01))
+            if not c.recv(4096):
+                break
+    except OSError:
+        pass
+    c.close()
 
 
 def notice(c, title, lines, size=720):

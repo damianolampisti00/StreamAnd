@@ -70,15 +70,6 @@ SILENCE_GATE = 0.5     # s of digital silence after which AUDIO stops (the Wi-Fi
 # the session; its volume waits in VOLUME_STATE until restored
 
 
-def restore_volume():
-    try:
-        with open(VOLUME_STATE) as f:
-            v = int(f.read().strip())
-    except (OSError, ValueError):
-        return
-    adb('shell', 'media', 'volume', '--stream', '3', '--set', str(v))
-    os.unlink(VOLUME_STATE)
-
 # device settings changed for the session; their old values are kept in
 # STATE until restored, so a crashed run is undone by the next one
 STATE = DEVICE_STATE
@@ -156,8 +147,118 @@ VIDEO_QUALITY = 60
 VIDEO_EXIT = 1.5
 
 
+SERIAL = None  # the device in use (adb -s), chosen by pick_device()
+
+
 def adb(*a, timeout=30):
-    return subprocess.run([ADB, *a], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    """adb on the device in use. A hung or missing adb is a failed command
+    (returncode -1), not an exception: an exception used to kill the calling
+    thread (the idle loop, which then never stopped a session again)."""
+    cmd = [ADB] + (['-s', SERIAL] if SERIAL else []) + list(a)
+    try:
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        log('adb timed out after %d s:' % timeout, ' '.join(a[:4]))
+    except OSError as e:
+        log('adb:', e)
+    return subprocess.CompletedProcess(cmd, -1, '', 'adb failed')
+
+
+def pick_device(wanted=None):
+    """the device adb talks to: the one asked for, or the only one ready"""
+    global SERIAL
+    r = adb('devices')
+    ready = [line.split('\t')[0] for line in r.stdout.splitlines()[1:] if line.endswith('\tdevice')]
+    if wanted:
+        if wanted not in ready:
+            raise RuntimeError('device %s is not ready (adb devices)' % wanted)
+        SERIAL = wanted
+    elif len(ready) == 1:
+        SERIAL = ready[0]
+    elif not ready:
+        raise RuntimeError('no Android device ready (adb devices)')
+    else:
+        raise RuntimeError('%d devices attached: choose one with --serial' % len(ready))
+    return SERIAL
+
+
+def load_state(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        log('ignoring', path, e)
+        return None
+
+
+def save_state(path, state):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + '.tmp', 'w') as f:
+        json.dump(state, f)
+    os.replace(path + '.tmp', path)
+
+
+def read_wm(what):
+    """the override set with 'wm size' / 'wm density' ('720x720', '200'), or None"""
+    r = adb('shell', 'wm', what)
+    if r.returncode:
+        raise RuntimeError('wm %s: the device does not answer' % what)
+    for line in r.stdout.splitlines():
+        if line.startswith('Override'):
+            return line.split(':', 1)[1].strip()
+    return None
+
+
+def restore_display():
+    """puts back what STATE holds; True when nothing is left to restore.
+
+    The file goes only once every value reads back as saved: with the USB
+    cable pulled at the wrong moment the device used to stay at 720x720 with
+    the original values lost. Now the idle loop (or the next session) tries
+    again once the device is back."""
+    state = load_state(STATE)
+    if state is None:
+        return True
+    settings = state['settings'] if 'settings' in state else state  # older files: settings only
+    wm = state.get('wm') or {}
+    ok = True
+    for k, v in settings.items():
+        ns, key = k.split()
+        if v in ('', 'null'):
+            adb('shell', 'settings', 'delete', ns, key)
+        else:
+            adb('shell', 'settings', 'put', ns, key, v)
+        now = adb('shell', 'settings', 'get', ns, key)
+        ok &= not now.returncode and now.stdout.strip() == (v if v not in ('', 'null') else 'null')
+    for what in ('size', 'density'):  # the user's own override, or none
+        adb('shell', 'wm', what, wm.get(what) or 'reset')
+        try:
+            ok &= read_wm(what) == wm.get(what)
+        except RuntimeError:
+            ok = False
+    if ok:
+        os.unlink(STATE)
+        log('device settings restored')
+    else:
+        log('device settings not restored yet (device away?): trying again later')
+    return ok
+
+
+def restore_volume():
+    """the media volume saved before muting the device; True when done"""
+    state = load_state(VOLUME_STATE)
+    if state is None:
+        return True
+    v = state['volume'] if isinstance(state, dict) else int(state)  # older files: a bare number
+    adb('shell', 'media', 'volume', '--stream', '3', '--set', str(v))
+    r = adb('shell', 'media', 'volume', '--stream', '3', '--get')
+    if 'volume is %d ' % v in r.stdout:
+        os.unlink(VOLUME_STATE)
+        return True
+    log('volume not restored yet: trying again later')
+    return False
 
 
 def read_exact(s, n):
@@ -185,13 +286,18 @@ class Device:
     def setup_display(self):
         """square size, density, text size, no status bar (Android 10 still
         has policy_control); the old settings go to STATE first"""
-        if os.path.exists(STATE):  # an earlier run did not restore: keep its values
+        if os.path.exists(STATE):  # an earlier run did not restore: finish that first
             log('restoring after an unclean exit')
-            self.restore_display()
-        orig = {'%s %s' % k: adb('shell', 'settings', 'get', *k).stdout.strip() for k in SETTINGS}
-        os.makedirs(os.path.dirname(STATE), exist_ok=True)
-        with open(STATE, 'w') as f:
-            json.dump(orig, f)
+            if not restore_display():  # else its session values would be saved as the originals
+                raise RuntimeError('the device still has an earlier session\'s settings')
+        orig = {}
+        for k in SETTINGS:
+            r = adb('shell', 'settings', 'get', *k)
+            if r.returncode:
+                raise RuntimeError('settings get: the device does not answer')
+            orig['%s %s' % k] = r.stdout.strip()
+        save_state(STATE, {'serial': SERIAL, 'settings': orig,
+                           'wm': {'size': read_wm('size'), 'density': read_wm('density')}})
         self.changed = True
         adb('shell', 'wm', 'size', '%dx%d' % (self.size, self.size))
         adb('shell', 'wm', 'density', str(self.dpi))
@@ -201,23 +307,6 @@ class Device:
             adb('shell', 'settings', 'put', ns, key, '0')
         if self.immersive:
             adb('shell', 'settings', 'put', 'global', 'policy_control', 'immersive.full=*')
-
-    def restore_display(self):
-        adb('shell', 'wm', 'size', 'reset')
-        adb('shell', 'wm', 'density', 'reset')
-        try:
-            with open(STATE) as f:
-                orig = json.load(f)
-        except (OSError, ValueError):
-            return
-        for k, v in orig.items():
-            ns, key = k.split()
-            if v in ('', 'null'):
-                adb('shell', 'settings', 'delete', ns, key)
-            else:
-                adb('shell', 'settings', 'put', ns, key, v)
-        os.unlink(STATE)
-        self.changed = False
 
     def start(self):
         r = adb('get-state')
@@ -233,7 +322,7 @@ class Device:
             self.port = t.getsockname()[1]
         adb('forward', 'tcp:%d' % self.port, 'localabstract:scrcpy_%08x' % scid)
         self.proc = subprocess.Popen(
-            [ADB, 'shell', 'CLASSPATH=' + DEVICE_JAR, 'app_process', '/', 'com.genymobile.scrcpy.Server',
+            [ADB] + (['-s', SERIAL] if SERIAL else []) + ['shell', 'CLASSPATH=' + DEVICE_JAR, 'app_process', '/', 'com.genymobile.scrcpy.Server',
              SCRCPY_VERSION, 'scid=%08x' % scid, 'log_level=info', 'audio=false', 'tunnel_forward=true',
              'control=true', 'video_codec=h264', 'max_fps=%d' % self.fps, 'video_bit_rate=%d' % self.bitrate,
              'stay_awake=true', 'power_on=true', 'cleanup=true', 'clipboard_autosync=false'],
@@ -357,7 +446,8 @@ class Device:
             adb('forward', '--remove', 'tcp:%d' % self.port)
         # cleanup=true on the device restores power and stay-awake by itself
         if self.changed:
-            self.restore_display()
+            restore_display()  # if it fails, STATE stays and the idle loop retries
+            self.changed = False
 
 
 class AudioCapture:
@@ -379,9 +469,7 @@ class AudioCapture:
         r = adb('shell', 'media', 'volume', '--stream', '3', '--get')
         vol = r.stdout.rsplit('volume is ', 1)[-1].split(' ', 1)[0]
         if vol.isdigit():
-            os.makedirs(os.path.dirname(VOLUME_STATE), exist_ok=True)
-            with open(VOLUME_STATE, 'w') as f:
-                f.write(vol)
+            save_state(VOLUME_STATE, {'volume': int(vol), 'serial': SERIAL})
             adb('shell', 'media', 'volume', '--stream', '3', '--set', '0')
         adb('shell', 'appops', 'set', SNDCPY, 'PROJECT_MEDIA', 'allow')  # no consent dialog
         with socket.socket() as t:
@@ -778,7 +866,7 @@ class Stream:
             return False
 
     # --- phone
-    def attach(self, c, early=b''):
+    def attach(self, c, early=b'', remote=None):
         c.setblocking(True)  # a socket from the hub may carry O_NONBLOCK
         # the app sends at least a keepalive every 2 s: silence means the
         # phone vanished (Wi-Fi gone), and the idle timer must start
@@ -793,16 +881,19 @@ class Stream:
             self.credits = CREDITS
             self.sent_gen = -1  # a fresh connection always gets a whole frame
             self.caps, self.client_y = 0, None
-            try:  # the bridge connects to the hub from this host
-                peer = c.getpeername()
-                self.remote = isinstance(peer, tuple) and peer[0] in ('127.0.0.1', '::1', '::ffff:127.0.0.1')
-            except OSError:
-                self.remote = False
+            if remote is not None:  # the hub says whether it came through the bridge
+                self.remote = remote
+            else:  # older hand-overs: the bridge connects to the hub from this host
+                try:
+                    peer = c.getpeername()
+                    self.remote = isinstance(peer, tuple) and peer[0] in ('127.0.0.1', '::1', '::ffff:127.0.0.1')
+                except OSError:
+                    self.remote = False
             self.video = self.force_box = None
             self.hist = []
         if old:
             self.drop(old)
-        log('[net] phone attached')
+        log('[net] phone attached' + (' through the bridge' if self.remote else ''))
         rate = AUDIO_RATE if self.audio else 0  # 0: the client opens no audio device
         hello = struct.pack('<HIH', proto.VERSION, rate, 3000) + self.title.encode()
         self.send_to(c, proto.HELLO, hello)
@@ -913,6 +1004,7 @@ class Service:
             if self.running() and self.prof == name:
                 return self.stream
             self._stop()  # another app's session, or a dead one
+            pick_device(self.a.serial)
             a, p = self.a, self.profiles[name]
             dev = Device(a.size, p['dpi'], a.fps, a.bitrate, p['font_scale'], not a.no_immersive)
             stream = Stream(dev, p['app'], p['title'], a.quality, p['audio'])
@@ -968,7 +1060,7 @@ class Service:
         with self.lock:
             self._stop()
 
-    def phone(self, c, early=b'', name=None):
+    def phone(self, c, early=b'', name=None, remote=None):
         # the app's first message after ROUTE: QUIT when it was closed (then
         # the device session ends now), else INPUT at once (no real delay)
         name = name or self.default
@@ -976,8 +1068,7 @@ class Service:
         if not p:
             log('unknown profile %r' % name)
             proto.notice(c, 'Android', text('no_profile', name))
-            time.sleep(5)
-            c.close()
+            proto.close_gently(c, 5)
             return
         if not early:
             c.settimeout(0.3)
@@ -1000,21 +1091,40 @@ class Service:
         except Exception as e:
             log('start failed:', e)
             proto.notice(c, p['title'], text('no_device'))
-            time.sleep(5)  # long enough to read it; the phone retries after
-            c.close()
+            proto.close_gently(c, 5)  # long enough to read it; the phone retries after
             return
         stream.on_quit = lambda: threading.Thread(target=self.stop, daemon=True).start()
-        stream.attach(c, early)
+        stream.attach(c, early, remote)
 
     def idle_loop(self):
+        retry_at = 0
         while True:
             time.sleep(5)
-            with self.lock:
+            # a session that is starting holds the lock for up to ~30 s:
+            # skip this round instead of waiting behind it
+            if not self.lock.acquire(blocking=False):
+                continue
+            try:
                 s = self.stream
                 if (self.a.idle and s and s.idle_since is not None
                         and time.monotonic() - s.idle_since > self.a.idle):
                     log('no phone for %d s' % self.a.idle)
                     self._stop()
+                elif (not self.running() and time.monotonic() > retry_at
+                      and (os.path.exists(STATE) or os.path.exists(VOLUME_STATE))):
+                    # settings left on the device (it was away): restore them
+                    # once it is back
+                    retry_at = time.monotonic() + 30
+                    try:
+                        pick_device(self.a.serial)
+                    except RuntimeError:
+                        continue
+                    restore_display()
+                    restore_volume()
+            except Exception as e:  # never let this thread die
+                log('idle loop:', type(e).__name__, e)
+            finally:
+                self.lock.release()
 
 
 def area(b):
@@ -1191,8 +1301,9 @@ def load_profiles(a):
 
 
 def serve_control(svc, path):
-    """hand-overs from the hub, with the phone's fd: 1 + early bytes, or
-    2 + u8 n + profile name + early bytes"""
+    """hand-overs from the hub, with the phone's fd: 1 + early bytes,
+    2 + u8 n + profile name + early bytes, or 3 + u8 flags (bit 0: through
+    the bridge) + u8 n + profile name + early bytes"""
     try:
         os.unlink(path)
     except FileNotFoundError:
@@ -1211,14 +1322,17 @@ def serve_control(svc, path):
             conn.close()
             continue
         conn.close()
-        if fds and msg[:1] in (b'\x01', b'\x02'):
-            name = None
+        if fds and msg[:1] in (b'\x01', b'\x02', b'\x03'):
+            name, remote, early = None, None, msg[1:]
             if msg[:1] == b'\x02':
                 n = msg[1]
-                name, msg = msg[2:2 + n].decode('utf-8', 'replace'), msg[1 + n:]
+                name, early = msg[2:2 + n].decode('utf-8', 'replace'), msg[2 + n:]
+            elif msg[:1] == b'\x03':
+                remote, n = bool(msg[1] & 1), msg[2]
+                name, early = msg[3:3 + n].decode('utf-8', 'replace'), msg[3 + n:]
             c = socket.socket(fileno=fds[0])
             c.setblocking(True)
-            threading.Thread(target=svc.phone, args=(c, msg[1:], name), daemon=True).start()
+            threading.Thread(target=svc.phone, args=(c, early, name or None, remote), daemon=True).start()
         else:
             for fd in fds:
                 os.close(fd)
@@ -1242,6 +1356,7 @@ def main(argv=None):
     ap.add_argument('--listen', type=int, help='test: also a plain TCP port on 127.0.0.1, without AUTH')
     ap.add_argument('--apps', default=PROFILES, help='profiles file (default %(default)s)')
     ap.add_argument('--default', help='profile for ROUTE "android" (default: the first one)')
+    ap.add_argument('--serial', help='the Android device to use (adb devices); needed with more than one')
     ap.add_argument('--idle', type=int, default=120, help='stop the session after this long without a phone (0: never)')
     ap.add_argument('--app', help='a single app (package name) instead of the profiles file')
     ap.add_argument('--title', default='Android')
@@ -1267,10 +1382,14 @@ def main(argv=None):
     signal.signal(signal.SIGTERM, on_term)
     signal.signal(signal.SIGINT, on_term)
 
-    if os.path.exists(STATE):  # a crashed run left the device in session mode
-        log('restoring the device after an unclean exit')
-        Device(0, 0, 0, 0, 1, False).restore_display()
-    restore_volume()
+    if os.path.exists(STATE) or os.path.exists(VOLUME_STATE):
+        log('restoring the device after an unclean exit')  # or later, in the idle loop
+        try:
+            pick_device(a.serial or (load_state(STATE) or {}).get('serial'))
+            restore_display()
+            restore_volume()
+        except (RuntimeError, AttributeError) as e:
+            log('not now:', e)
     threading.Thread(target=svc.idle_loop, daemon=True).start()
     threading.Thread(target=serve_control, args=(svc, a.control), daemon=True).start()
     if a.listen:

@@ -18,7 +18,9 @@ payload.
    (type 19).
 
 On a refusal the hub waits 2 s, sends HELLO and one FRAME with a message,
-stops writing and closes after about 5 s.
+stops writing and closes after about 5 s. After 5 refusals within 60 s an
+address is ignored (connections closed at once) until that window has
+passed; the bridge's address never is.
 
 ### AUTH (type 20, client → hub)
 
@@ -36,8 +38,14 @@ Keys live in `hub_keys` on the server: one line per app,
 
 ### Hand-over (hub → service, Unix socket)
 
-`0x01` + early bytes, or `0x02` · `u8 n` · profile name · early bytes; the
-phone's socket travels as the ancillary file descriptor.
+`0x03` · `u8 flags` (bit 0: the phone came through the bridge) · `u8 n` ·
+profile name (empty: the default profile) · early bytes. The phone's socket
+travels as the ancillary file descriptor. The service still accepts the
+older forms `0x01` + early bytes and `0x02` · `u8 n` · profile · early bytes.
+
+Connections from 127.0.0.1/::1, or from the addresses in
+`STREAMAND_BRIDGE_PEERS`, count as coming through the bridge (lower audio
+bitrate, larger buffers).
 
 ## Server → client
 
