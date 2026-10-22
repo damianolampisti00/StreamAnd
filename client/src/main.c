@@ -850,6 +850,7 @@ static EGLContext g_ctx;
 static int g_sw, g_sh;
 static GLuint g_prog, g_tex[3];
 static int g_tex_w, g_tex_h;
+static char g_group[64]; /* our window group: dialogs (pairing) show over it */
 
 static int gl_init(void)
 {
@@ -863,6 +864,10 @@ static int gl_init(void)
 
     if (screen_create_context(&g_sctx, 0) || screen_create_window(&g_win, g_sctx))
         return -1;
+    /* right after the window: without a group no dialog can be shown */
+    snprintf(g_group, sizeof g_group, "streamand-%d", (int)getpid());
+    if (screen_create_window_group(g_win, g_group))
+        logmsg("window group: %s\n", strerror(errno));
     screen_set_window_property_iv(g_win, SCREEN_PROPERTY_USAGE, &usage);
     screen_set_window_property_iv(g_win, SCREEN_PROPERTY_FORMAT, &fmt);
     screen_set_window_property_iv(g_win, SCREEN_PROPERTY_IDLE_MODE, &idle);
@@ -1206,7 +1211,9 @@ static void show_dialog_prompt(const char *problem)
     dialog_set_prompt_input_placeholder(g_dialog, "address code");
     dialog_add_button(g_dialog, "Pair", true, "pair", true);
     dialog_add_button(g_dialog, "Quit", true, "quit", true);
-    dialog_show(g_dialog);
+    dialog_set_group_id(g_dialog, g_group);
+    if (dialog_show(g_dialog) != BPS_SUCCESS)
+        logmsg("dialog: %s\n", strerror(errno));
 }
 
 static void show_alert(const char *text, const char *context)
@@ -1216,7 +1223,9 @@ static void show_alert(const char *text, const char *context)
     dialog_create_alert(&g_dialog);
     dialog_set_alert_message_text(g_dialog, text);
     dialog_add_button(g_dialog, "OK", true, context, true);
-    dialog_show(g_dialog);
+    dialog_set_group_id(g_dialog, g_group);
+    if (dialog_show(g_dialog) != BPS_SUCCESS)
+        logmsg("dialog: %s\n", strerror(errno));
 }
 
 static void *pair_thread(void *arg)
