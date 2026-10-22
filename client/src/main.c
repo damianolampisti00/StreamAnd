@@ -1252,6 +1252,7 @@ static void *pair_thread(void *arg)
                  "Paired as \"%s\".\n\nServer fingerprint:\n%s\n\nIt must match the one shown by "
                  "streamand pair.", g_conf.keyid, g_pair_fp);
     g_pair_state = g_pair_msg[0] == 'P' && !strncmp(g_pair_msg, "Paired", 6) ? 2 : 3;
+    logmsg("pairing with \"%s\": %s\n", host, g_pair_state == 2 ? "ok" : g_pair_msg);
     return NULL;
 }
 

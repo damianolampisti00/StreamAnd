@@ -798,7 +798,7 @@ int pair_with(const char *host, const char *code, const char *name, char *err, s
     memset(&cn, 0, sizeof cn);
     cn.net.fd = -1;
     if (connect_lan(h, port, 4000, 0)) {
-        snprintf(err, errlen, "Server %s:%d non raggiungibile.", h, port);
+        snprintf(err, errlen, "Server %s:%d not reachable.", h, port);
         return -1;
     }
     pthread_mutex_lock(&g_send_lock);
@@ -812,12 +812,22 @@ int pair_with(const char *host, const char *code, const char *name, char *err, s
     memcpy(in + 63, name, nl);
     hmac_sha256(c, cn_len, in, 63 + nl, msg + 17);
     memcpy(msg + 49, name, nl);
-    if (send_msg(MSG_PAIR, msg, 49 + nl) || recv_msg(&type, &body, &cap, &len, 10000)) {
-        snprintf(err, errlen, "Connessione interrotta.");
+    logmsg("pairing as \"%s\"\n", name);
+    if (send_msg(MSG_PAIR, msg, 49 + nl)) {
+        snprintf(err, errlen, "Connection lost (sending).");
         goto out;
     }
+    rc = recv_msg(&type, &body, &cap, &len, 10000);
+    if (rc) {
+        logmsg("pairing: no answer (%d)\n", rc);
+        snprintf(err, errlen, "Connection lost (no answer).");
+        rc = -1;
+        goto out;
+    }
+    rc = -1;
+    logmsg("pairing: answer type %d, %u bytes, status %d\n", type, (unsigned)len, len ? body[0] : -1);
     if (type != MSG_PAIRED || len < 2 || body[0] != 0) {
-        snprintf(err, errlen, "Codice errato o scaduto: crea un nuovo codice con streamand pair.");
+        snprintf(err, errlen, "Wrong or expired code: make a new one with streamand pair.");
         goto out;
     }
     snprintf(json, sizeof json, "%s", (char *)body + 1);
@@ -826,7 +836,8 @@ int pair_with(const char *host, const char *code, const char *name, char *err, s
         char got[65] = "";
         json_str(json, "pin", got, sizeof got);
         if (strcmp(got, pin)) { /* what the server says its key is must be what we saw */
-            snprintf(err, errlen, "Il server non corrisponde: associazione annullata.");
+            logmsg("pairing: server says pin %s, we saw %s\n", got, pin);
+            snprintf(err, errlen, "The server's key does not match: pairing cancelled.");
             goto out;
         }
     }
@@ -835,13 +846,14 @@ int pair_with(const char *host, const char *code, const char *name, char *err, s
     snprintf(g_conf.pin, sizeof g_conf.pin, "%s", pin);
     if (json_str(json, "keyid", g_conf.keyid, sizeof g_conf.keyid) ||
         json_str(json, "hubkey", g_conf.hubkey, sizeof g_conf.hubkey)) {
-        snprintf(err, errlen, "Risposta del server non valida.");
+        snprintf(err, errlen, "Invalid answer from the server.");
         goto out;
     }
     json_str(json, "remote", g_conf.remote, sizeof g_conf.remote);
     json_str(json, "token", g_conf.token, sizeof g_conf.token);
     if (write_config()) {
-        snprintf(err, errlen, "Impossibile salvare le impostazioni.");
+        logmsg("pairing: settings not saved: %s\n", strerror(errno));
+        snprintf(err, errlen, "Settings could not be saved.");
         goto out;
     }
     for (i = 0; i < 8 && fplen > 40; i++) /* as `streamand cert`: AAAA:BBBB:... */
