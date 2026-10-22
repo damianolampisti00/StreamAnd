@@ -21,19 +21,19 @@
  * Alt included); Alt+Backspace = Android BACK, Alt+Space = bring the app back
  * to the front. Touch works on the whole picture.
  *
- * Settings: data/streamand.conf (written with empty values on first start):
- *   host=, port=     the server at home (LAN, plain TCP; port 3970)
- *   remote=, token=  away from home: wss://host/path and its bearer token
- *   hubkey=          this app's secret (the server's hub_keys line)
- *   keyid=           that line's id (default "android")
- *   profile=         the server's app profile (default: the server's default)
- * Each connection tries the home server first (short timeout), then the
- * remote one, and opens with AUTH signed with the hubkey.
+ * Settings: data/streamand.conf, written by pairing (net.h). The first
+ * start, or a key the server refuses, opens the pairing dialog: the server's
+ * address and the code shown by `streamand pair`. The app then starts its
+ * background service (service.c), which brings the device's notifications
+ * to the Hub; tapping one opens this app on that notification's profile.
  * Log: data/client.log.
  */
 #include <bps/bps.h>
+#include <bps/deviceinfo.h>
+#include <bps/dialog.h>
 #include <bps/event.h>
 #include <bps/navigator.h>
+#include <bps/navigator_invoke.h>
 #include <bps/screen.h>
 #include <screen/screen.h>
 #include <sys/keycodes.h>
@@ -63,79 +63,13 @@
 #include <clipboard/clipboard.h>
 #include <opus/opus.h> /* third_party/build_opus.sh: libopus 1.5.2, fixed point */
 #include "jpeglib.h"
-#include "mbedtls/base64.h"
-#include "mbedtls/ctr_drbg.h"
-#include "mbedtls/entropy.h"
-#include "mbedtls/error.h"
-#include "mbedtls/md.h"
-#include "mbedtls/net_sockets.h"
-#include "mbedtls/ssl.h"
-
-/* ------------------------------------------------------------------ util */
-
-static FILE *g_log;
-static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static double now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
-}
-
-static void logmsg(const char *fmt, ...)
-{
-    va_list ap;
-    time_t t = time(NULL);
-    struct tm tm;
-    if (!g_log)
-        return;
-    localtime_r(&t, &tm);
-    pthread_mutex_lock(&g_log_lock);
-    fprintf(g_log, "%02d:%02d:%02d ", tm.tm_hour, tm.tm_min, tm.tm_sec);
-    va_start(ap, fmt);
-    vfprintf(g_log, fmt, ap);
-    va_end(ap);
-    fflush(g_log);
-    pthread_mutex_unlock(&g_log_lock);
-}
-
-static void put_u16(unsigned char *p, uint16_t v)
-{
-    p[0] = v;
-    p[1] = v >> 8;
-}
-
-static void put_u32(unsigned char *p, uint32_t v)
-{
-    p[0] = v;
-    p[1] = v >> 8;
-    p[2] = v >> 16;
-    p[3] = v >> 24;
-}
-
-static uint32_t get_u32(const unsigned char *p)
-{
-    return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
-}
-
-static uint16_t get_u16(const unsigned char *p)
-{
-    return p[0] | p[1] << 8;
-}
+#include "net.h"
 
 /* ---------------------------------------------------------------- shared */
 
-static char g_host[128];              /* LAN server, or empty */
-static int g_port = 3970;
-static char g_remote[256];            /* wss://host[:port]/path, or empty */
-static char g_token[128];
-static char g_hubkey[128];            /* signs AUTH; never sent itself */
-static char g_keyid[64] = "android";  /* the hubkey's id on the server */
 static char g_route[80] = "android";  /* ROUTE: "android" or "android:<profile>" */
-static volatile int g_remote_mode;    /* current connection goes through it */
-
-static volatile int g_quit;
+static volatile int g_paired;         /* settings complete: connect */
+static volatile int g_refused;        /* the server refused our key: pair again */
 static volatile int g_active = 1;     /* app in foreground: stay connected */
 /* Threads idle in the background wait here instead of polling every 100 ms
  * (standbymon, 2026-10-14: the minimised app woke the phone ~600 times a
@@ -194,7 +128,7 @@ static int settle_active(int ms)
 static void wait_active(void)
 {
     pthread_mutex_lock(&g_act_m);
-    while (!g_active && !g_quit)
+    while ((!g_active || !g_paired) && !g_quit)
         pthread_cond_wait(&g_act_c, &g_act_m);
     pthread_mutex_unlock(&g_act_m);
 }
@@ -202,9 +136,6 @@ static volatile int g_connected;
 static volatile int g_redraw = 1;     /* main loop: draw on the next tick */
 static char g_title[160];             /* app title from HELLO */
 static volatile int g_audio_rate;     /* from HELLO; 0 until known */
-
-static int g_fd = -1;
-static pthread_mutex_t g_send_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* frame mailbox: network -> decode thread (latest wins, except regions:
  * screen 3 covers only part of the picture, so it is never replaced) */
@@ -243,442 +174,6 @@ static struct {
     volatile unsigned ratio_n;
     volatile double decode_ms;
 } st;
-
-/* ------------------------------------------------------------- transport */
-
-/*
- * At home: plain TCP to host:port. Away: a WebSocket over TLS (wss://) to
- * the server's bridge through a tunnel, carrying the same byte stream
- * (downlink: binary messages of any size, read as one stream; uplink: one
- * masked binary message per protocol message).
- *
- * mbedTLS contexts are not thread-safe, so every TLS call runs under
- * g_send_lock. The network thread waits for data in select() without the
- * lock and reads with a 2 ms timeout, so INPUT from the main thread never
- * waits behind a read.
- */
-static struct {
-    int tls, ws;
-    mbedtls_net_context net;
-    mbedtls_ssl_context ssl;
-    mbedtls_ssl_config conf;
-    uint64_t ws_left;   /* payload bytes left in the current downlink frame */
-    int ws_op;
-} cn;
-
-static mbedtls_entropy_context tls_entropy;
-static mbedtls_ctr_drbg_context tls_drbg;
-static mbedtls_x509_crt tls_ca;
-static int tls_ready;
-static uint32_t ws_mask_state = 0x9e3779b9;
-
-/* raw bytes out; the caller holds g_send_lock */
-static int io_write(const unsigned char *p, size_t n)
-{
-    while (n) {
-        int r;
-        if (cn.tls) {
-            r = mbedtls_ssl_write(&cn.ssl, p, n);
-            if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE)
-                continue;
-        } else {
-            r = send(cn.net.fd, p, n, 0);
-            if (r < 0 && errno == EINTR)
-                continue;
-        }
-        if (r <= 0)
-            return -1;
-        p += r;
-        n -= r;
-    }
-    return 0;
-}
-
-/* at least one raw byte in (at most n), or -1 */
-static int io_read(unsigned char *p, size_t n)
-{
-    if (!cn.tls) {
-        for (;;) {
-            ssize_t r = recv(cn.net.fd, p, n, 0);
-            if (r < 0 && errno == EINTR)
-                continue;
-            if (r > 0)
-                return (int)r;
-            logmsg("%s\n", r ? strerror(errno) : "closed by the server");
-            return -1;
-        }
-    }
-    for (;;) {
-        int r;
-        if (!mbedtls_ssl_check_pending(&cn.ssl)) {
-            fd_set rs;
-            struct timeval tv = { 1, 0 };
-            FD_ZERO(&rs);
-            FD_SET(cn.net.fd, &rs);
-            r = select(cn.net.fd + 1, &rs, NULL, NULL, &tv);
-            if (r < 0 && errno != EINTR)
-                return -1;
-            if (r <= 0) {
-                if (g_quit)
-                    return -1;
-                continue;
-            }
-        }
-        pthread_mutex_lock(&g_send_lock);
-        r = mbedtls_ssl_read(&cn.ssl, p, n);
-        pthread_mutex_unlock(&g_send_lock);
-        if (r > 0)
-            return r;
-        if (r == MBEDTLS_ERR_SSL_TIMEOUT || r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE)
-            continue;
-        if (r < 0 && r != MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
-            char e[100];
-            mbedtls_strerror(r, e, sizeof e);
-            logmsg("tls read: %s\n", e);
-        }
-        return -1;
-    }
-}
-
-static int io_read_all(unsigned char *p, size_t n)
-{
-    while (n) {
-        int r = io_read(p, n);
-        if (r < 0)
-            return -1;
-        p += r;
-        n -= r;
-    }
-    return 0;
-}
-
-/* one masked WebSocket frame; the caller holds g_send_lock */
-static int ws_write_frame(int op, const unsigned char *p, size_t n)
-{
-    unsigned char f[8 + 125];
-    size_t i;
-    if (n > 125)
-        return -1;
-    ws_mask_state ^= ws_mask_state << 13; /* xorshift: masking is not security */
-    ws_mask_state ^= ws_mask_state >> 17;
-    ws_mask_state ^= ws_mask_state << 5;
-    f[0] = 0x80 | op;
-    f[1] = 0x80 | n;
-    put_u32(f + 2, ws_mask_state);
-    for (i = 0; i < n; i++)
-        f[6 + i] = p[i] ^ f[2 + (i & 3)];
-    return io_write(f, 6 + n);
-}
-
-/* payload bytes of the downlink stream (at most n), or -1 */
-static int ws_read(unsigned char *p, size_t n)
-{
-    for (;;) {
-        unsigned char h[8];
-        uint64_t len;
-        if (cn.ws_left && (cn.ws_op == 0 || cn.ws_op == 2)) {
-            int r = io_read(p, n < cn.ws_left ? n : (size_t)cn.ws_left);
-            if (r > 0)
-                cn.ws_left -= r;
-            return r;
-        }
-        if (io_read_all(h, 2))
-            return -1;
-        if (h[1] & 0x80) { /* servers never mask */
-            logmsg("ws: masked frame\n");
-            return -1;
-        }
-        cn.ws_op = h[0] & 0x0f; /* before h is reused for the extended length */
-        len = h[1] & 0x7f;
-        if (len == 126) {
-            if (io_read_all(h, 2))
-                return -1;
-            len = h[0] << 8 | h[1];
-        } else if (len == 127) {
-            int i;
-            if (io_read_all(h, 8))
-                return -1;
-            for (len = 0, i = 0; i < 8; i++)
-                len = len << 8 | h[i];
-        }
-        cn.ws_left = len;
-        if (cn.ws_op == 0 || cn.ws_op == 2)
-            continue;
-        if (cn.ws_op == 8 || len > 125) { /* close (or broken control frame) */
-            logmsg("ws: closed by the server\n");
-            return -1;
-        }
-        { /* ping / pong / text: read the payload; answer pings */
-            unsigned char c[125];
-            if (io_read_all(c, (size_t)len))
-                return -1;
-            cn.ws_left = 0;
-            if (cn.ws_op == 9) {
-                pthread_mutex_lock(&g_send_lock);
-                ws_write_frame(10, c, (size_t)len);
-                pthread_mutex_unlock(&g_send_lock);
-            }
-        }
-    }
-}
-
-static int recv_all(unsigned char *p, size_t n)
-{
-    while (n) {
-        int r = cn.ws ? ws_read(p, n) : io_read(p, n);
-        if (r <= 0)
-            return -1;
-        p += r;
-        n -= r;
-    }
-    return 0;
-}
-
-static int send_msg(int type, const unsigned char *payload, size_t n)
-{
-    unsigned char small[64], *buf = small;
-    int rc = -1;
-    if (n + 5 > sizeof small && !(buf = malloc(n + 5))) /* CLIPBOARD, AUTH */
-        return -1;
-    put_u32(buf, n + 1);
-    buf[4] = type;
-    memcpy(buf + 5, payload, n);
-    pthread_mutex_lock(&g_send_lock);
-    if (g_fd >= 0)
-        rc = cn.ws ? ws_write_frame(2, buf, n + 5) : io_write(buf, n + 5);
-    pthread_mutex_unlock(&g_send_lock);
-    if (buf != small)
-        free(buf);
-    return rc;
-}
-
-/*
- * AUTH (type 20), the first message of every connection: u8 version 1 ·
- * u8 n · key id · u64 unix time · 16-byte nonce · HMAC-SHA256(hubkey,
- * "s3ds-auth1" + all of the above). The hub refuses old times and reused
- * nonces, so a recorded AUTH can't be played back. (The magic string is part
- * of protocol v1 and keeps its historical name.)
- */
-static int send_auth(void)
-{
-    static const char magic[] = "s3ds-auth1";
-    unsigned char m[2 + sizeof g_keyid + 8 + 16 + 32], in[sizeof magic - 1 + sizeof m - 32];
-    size_t n = strlen(g_keyid), body = 2 + n + 8 + 16;
-    uint64_t t = (uint64_t)time(NULL);
-    int fd, i;
-    if (!g_hubkey[0]) {
-        logmsg("no hubkey= in streamand.conf: the hub will refuse us\n");
-        return -1;
-    }
-    m[0] = 1;
-    m[1] = n;
-    memcpy(m + 2, g_keyid, n);
-    for (i = 0; i < 8; i++)
-        m[2 + n + i] = t >> (8 * i);
-    fd = open("/dev/urandom", O_RDONLY);
-    if (fd < 0 || read(fd, m + 10 + n, 16) != 16) { /* time + clock still make it unique */
-        double c = now_ms();
-        memcpy(m + 10 + n, &c, sizeof c);
-        memcpy(m + 18 + n, &t, sizeof t);
-    }
-    if (fd >= 0)
-        close(fd);
-    memcpy(in, magic, sizeof magic - 1);
-    memcpy(in + sizeof magic - 1, m, body);
-    if (mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), (const unsigned char *)g_hubkey,
-                        strlen(g_hubkey), in, sizeof magic - 1 + body, m + body))
-        return -1;
-    return send_msg(20, m, body + 32);
-}
-
-static void send_route(void)
-{
-    send_msg(17, (const unsigned char *)g_route, strlen(g_route)); /* ROUTE: right after AUTH */
-}
-
-/* --------------------------------------------------------------- network */
-
-/* TCP connect with a timeout (a LAN address on mobile data never answers) */
-static int tcp_connect(const char *host, int port, int timeout_ms)
-{
-    struct addrinfo hints, *res, *ai;
-    char ps[16];
-    int fd = -1, one = 1;
-    memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_INET; /* BB10 on mobile data: no usable IPv6 */
-    hints.ai_socktype = SOCK_STREAM;
-    snprintf(ps, sizeof ps, "%d", port);
-    if (getaddrinfo(host, ps, &hints, &res)) {
-        res_init(); /* the resolver keeps the DNS servers of the old network */
-        if (getaddrinfo(host, ps, &hints, &res))
-            return -1;
-    }
-    for (ai = res; ai; ai = ai->ai_next) {
-        int fl, err = 0;
-        socklen_t el = sizeof err;
-        fd_set ws;
-        struct timeval tv = { timeout_ms / 1000, timeout_ms % 1000 * 1000 };
-        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0)
-            continue;
-        fl = fcntl(fd, F_GETFL, 0);
-        fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-        if (connect(fd, ai->ai_addr, ai->ai_addrlen) && errno != EINPROGRESS)
-            err = errno;
-        else {
-            FD_ZERO(&ws);
-            FD_SET(fd, &ws);
-            if (select(fd + 1, NULL, &ws, NULL, &tv) != 1)
-                err = ETIMEDOUT;
-            else
-                getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el);
-        }
-        if (!err) {
-            fcntl(fd, F_SETFL, fl);
-            break;
-        }
-        close(fd);
-        fd = -1;
-    }
-    freeaddrinfo(res);
-    if (fd >= 0) {
-        int rcv = 256 * 1024;
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof rcv);
-    }
-    return fd;
-}
-
-static void conn_close(void)
-{
-    pthread_mutex_lock(&g_send_lock);
-    g_fd = -1;
-    pthread_mutex_unlock(&g_send_lock);
-    if (cn.tls) {
-        mbedtls_ssl_free(&cn.ssl);
-        mbedtls_ssl_config_free(&cn.conf);
-    }
-    if (cn.net.fd >= 0)
-        close(cn.net.fd);
-    cn.net.fd = -1;
-    cn.tls = cn.ws = 0;
-}
-
-/* wss://host[:port]/path: TLS handshake, then the WebSocket upgrade */
-static int connect_remote(void)
-{
-    char host[200], path[200] = "/", req[800], resp[2048], key[32];
-    unsigned char nonce[16];
-    const char *h = g_remote + 6, *slash;
-    int port = 443, r;
-    size_t hl, kl, n = 0;
-
-    if (strncmp(g_remote, "wss://", 6))
-        return -1;
-    slash = strchr(h, '/');
-    hl = slash ? (size_t)(slash - h) : strlen(h);
-    if (hl >= sizeof host)
-        return -1;
-    memcpy(host, h, hl);
-    host[hl] = 0;
-    if (slash)
-        snprintf(path, sizeof path, "%s", slash);
-    if (strchr(host, ':')) {
-        port = atoi(strchr(host, ':') + 1);
-        *strchr(host, ':') = 0;
-    }
-
-    if (!tls_ready) {
-        mbedtls_entropy_init(&tls_entropy);
-        mbedtls_ctr_drbg_init(&tls_drbg);
-        mbedtls_x509_crt_init(&tls_ca);
-        if (mbedtls_ctr_drbg_seed(&tls_drbg, mbedtls_entropy_func, &tls_entropy,
-                                  (const unsigned char *)"streamand", 9)
-            || mbedtls_x509_crt_parse_file(&tls_ca, "app/native/assets/cacert.pem") < 0) {
-            logmsg("tls init failed\n");
-            return -1;
-        }
-        tls_ready = 1;
-    }
-
-    cn.net.fd = tcp_connect(host, port, 8000);
-    if (cn.net.fd < 0) {
-        logmsg("remote %s:%d: no TCP connection\n", host, port);
-        return -1;
-    }
-    cn.tls = 1;
-    mbedtls_ssl_init(&cn.ssl);
-    mbedtls_ssl_config_init(&cn.conf);
-    if (mbedtls_ssl_config_defaults(&cn.conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
-                                    MBEDTLS_SSL_PRESET_DEFAULT))
-        goto fail;
-    mbedtls_ssl_conf_authmode(&cn.conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-    mbedtls_ssl_conf_ca_chain(&cn.conf, &tls_ca, NULL);
-    mbedtls_ssl_conf_rng(&cn.conf, mbedtls_ctr_drbg_random, &tls_drbg);
-    mbedtls_ssl_conf_read_timeout(&cn.conf, 8000); /* handshake and upgrade */
-    if (mbedtls_ssl_setup(&cn.ssl, &cn.conf) || mbedtls_ssl_set_hostname(&cn.ssl, host))
-        goto fail;
-    mbedtls_ssl_set_bio(&cn.ssl, &cn.net, mbedtls_net_send, NULL, mbedtls_net_recv_timeout);
-    while ((r = mbedtls_ssl_handshake(&cn.ssl))) {
-        char e[100];
-        if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE)
-            continue;
-        mbedtls_strerror(r, e, sizeof e);
-        logmsg("remote %s: TLS handshake: %s\n", host, e);
-        goto fail;
-    }
-
-    mbedtls_ctr_drbg_random(&tls_drbg, nonce, sizeof nonce);
-    mbedtls_base64_encode((unsigned char *)key, sizeof key, &kl, nonce, sizeof nonce);
-    snprintf(req, sizeof req,
-             "GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-             "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer %s\r\n"
-             "User-Agent: StreamAnd-bb10\r\n\r\n",
-             path, host, key, g_token);
-    if (io_write((const unsigned char *)req, strlen(req)))
-        goto fail;
-    /* byte by byte: the hub's first messages follow the headers at once */
-    while (n < sizeof resp - 1) {
-        if (io_read((unsigned char *)resp + n, 1) < 0)
-            goto fail;
-        n++;
-        if (n >= 4 && !memcmp(resp + n - 4, "\r\n\r\n", 4))
-            break;
-    }
-    resp[n] = 0;
-    if (strncmp(resp, "HTTP/1.1 101", 12)) {
-        resp[strcspn(resp, "\r\n")] = 0;
-        logmsg("remote %s: upgrade refused: %s\n", host, resp);
-        goto fail;
-    }
-    mbedtls_ssl_conf_read_timeout(&cn.conf, 2); /* see the comment on top */
-    cn.ws = 1;
-    cn.ws_left = 0;
-    cn.ws_op = 2;
-    logmsg("remote %s: TLS %s %s\n", host, mbedtls_ssl_get_version(&cn.ssl),
-           mbedtls_ssl_get_ciphersuite(&cn.ssl));
-    return 0;
-fail:
-    conn_close();
-    return -1;
-}
-
-/* home server first (quick timeout), then the remote one if configured */
-static int connect_server(void)
-{
-    memset(&cn, 0, sizeof cn);
-    cn.net.fd = g_host[0] ? tcp_connect(g_host, g_port, 800) : -1;
-    if (cn.net.fd >= 0) {
-        g_remote_mode = 0;
-        return 0;
-    }
-    if (g_remote[0] && connect_remote() == 0) {
-        g_remote_mode = 1;
-        return 0;
-    }
-    cn.net.fd = -1;
-    return -1;
-}
 
 static void ring_put(const unsigned char *p, size_t n)
 {
@@ -723,50 +218,43 @@ static void send_clipboard(void)
 
 static void *net_thread(void *arg)
 {
-    unsigned char hdr[5], *body = NULL;
+    unsigned char *body = NULL;
     size_t cap = 0;
     (void)arg;
     while (!g_quit) {
-        if (!g_active) {
+        int rc;
+        if (!g_active || !g_paired) {
             wait_active();
             continue;
         }
         if (settle_active(250))
             continue;
-        if (connect_server() < 0) {
-            logmsg("connect %s:%d%s failed\n", g_host, g_port, g_remote[0] ? " and remote" : "");
+        rc = connect_server(g_route);
+        if (rc == -2) { /* the key was refused (revoked, or another server): pair again */
+            g_paired = 0;
+            g_refused = 1;
+            continue;
+        }
+        if (rc) {
+            logmsg("no server (%s%s%s)\n", g_conf.host, g_conf.remote[0] ? ", " : "", g_conf.remote);
             sleep(1);
             continue;
         }
-        logmsg("connected to %s\n", g_remote_mode ? g_remote : g_host);
-        pthread_mutex_lock(&g_send_lock);
-        g_fd = cn.net.fd;
-        pthread_mutex_unlock(&g_send_lock);
         g_connected = 1;
-        send_auth();
-        send_route();
         {
             unsigned char caps[4];
             put_u32(caps, CAP_REGIONS | CAP_HALF | CAP_COMPOSITE | CAP_ODD_MOVE | CAP_OPUS);
-            send_msg(21, caps, 4); /* CAPS: the server may send regions */
+            send_msg(MSG_CAPS, caps, 4); /* the server may send regions */
         }
         send_clipboard();
         while (!g_quit && g_active) {
+            int type;
+            size_t blen;
             uint32_t len;
-            if (recv_all(hdr, 5))
+            if (recv_msg(&type, &body, &cap, &blen, -1))
                 break;
-            len = get_u32(hdr);
-            if (len < 1 || len > 2 * 1024 * 1024) {
-                logmsg("bad length %u\n", len);
-                break;
-            }
-            if (cap < len) {
-                cap = len * 2;
-                body = realloc(body, cap);
-            }
-            if (recv_all(body, len - 1))
-                break;
-            switch (hdr[4]) {
+            len = blen + 1; /* as on the wire: the type byte too */
+            switch (type) {
             case 1: /* HELLO, optionally followed by the app's title */
                 if (len - 1 >= 8) {
                     size_t tl = len - 1 - 8 < sizeof g_title - 1 ? len - 1 - 8 : sizeof g_title - 1;
@@ -1638,9 +1126,33 @@ static void apply_window(const char *why, int value)
     }
 }
 
+/* drop the connection: the network thread connects again (new route) */
+static void reconnect(void)
+{
+    pthread_mutex_lock(&g_send_lock);
+    if (g_fd >= 0)
+        shutdown(g_fd, SHUT_RDWR);
+    pthread_mutex_unlock(&g_send_lock);
+}
+
 static void handle_navigator_event(bps_event_t *ev)
 {
     switch (bps_event_get_code(ev)) {
+    case NAVIGATOR_INVOKE_TARGET: { /* a tap on a notification: its profile */
+        const navigator_invoke_invocation_t *inv = navigator_invoke_event_get_invocation(ev);
+        const char *data = inv ? navigator_invoke_invocation_get_data(inv) : NULL;
+        int n = inv ? navigator_invoke_invocation_get_data_length(inv) : 0;
+        char route[80];
+        if (!data || n <= 0 || n > 60)
+            break;
+        snprintf(route, sizeof route, "android:%.*s", n, data);
+        if (strcmp(route, g_route)) {
+            snprintf(g_route, sizeof g_route, "%s", route);
+            logmsg("opened from a notification: %s\n", g_route);
+            reconnect();
+        }
+        break;
+    }
     case NAVIGATOR_EXIT:
         logmsg("exit\n");
         quit_all();
@@ -1671,39 +1183,121 @@ static void handle_navigator_event(bps_event_t *ev)
 
 /* ------------------------------------------------------------------ main */
 
-#define CONF "data/streamand.conf"
+/* --- pairing (the dialogs live on the main thread, the network work in its own) */
 
-static void read_config(void)
+static dialog_instance_t g_dialog;
+static char g_pair_input[200];
+static volatile int g_pair_state; /* 1 running, 2 done ok, 3 failed */
+static char g_pair_msg[300], g_pair_fp[48];
+
+static void show_dialog_prompt(const char *problem)
 {
-    FILE *f = fopen(CONF, "r");
-    char line[384];
-    if (!f) { /* first start: a template to fill in (pairing comes later) */
-        f = fopen(CONF, "w");
-        if (f) {
-            fprintf(f, "host=\nport=%d\nhubkey=\nkeyid=%s\nprofile=\nremote=\ntoken=\n", g_port, g_keyid);
-            fclose(f);
-        }
-        logmsg("%s written: fill in host= and hubkey=\n", CONF);
+    char msg[700];
+    if (g_dialog)
         return;
+    snprintf(msg, sizeof msg,
+             "%s%sOn the server run:  streamand pair\nThen type here the server's address and the code, "
+             "separated by a space (for example: 192.0.2.10 ABCD-EFGH-JKM; add :port if not 3970). "
+             "With only the code, the last server is used.",
+             problem ? problem : "", problem ? "\n\n" : "");
+    dialog_create_prompt(&g_dialog);
+    dialog_set_title_text(g_dialog, "Pair StreamAnd");
+    dialog_set_prompt_message_text(g_dialog, msg);
+    dialog_set_prompt_input_placeholder(g_dialog, "address code");
+    dialog_add_button(g_dialog, "Pair", true, "pair", true);
+    dialog_add_button(g_dialog, "Quit", true, "quit", true);
+    dialog_show(g_dialog);
+}
+
+static void show_alert(const char *text, const char *context)
+{
+    if (g_dialog)
+        return;
+    dialog_create_alert(&g_dialog);
+    dialog_set_alert_message_text(g_dialog, text);
+    dialog_add_button(g_dialog, "OK", true, context, true);
+    dialog_show(g_dialog);
+}
+
+static void *pair_thread(void *arg)
+{
+    char host[128] = "", code[64] = "", name[64] = "BlackBerry";
+    deviceinfo_details_t *d = NULL;
+    (void)arg;
+    if (sscanf(g_pair_input, "%127s %63s", host, code) == 1) { /* only the code: the last server */
+        snprintf(code, sizeof code, "%s", host);
+        if (g_conf.host[0])
+            snprintf(host, sizeof host, "%s:%d", g_conf.host, g_conf.port);
+        else
+            host[0] = 0;
     }
-    while (fgets(line, sizeof line, f)) {
-        line[strcspn(line, "\r\n")] = 0;
-        if (!strncmp(line, "host=", 5))
-            snprintf(g_host, sizeof g_host, "%s", line + 5);
-        else if (!strncmp(line, "port=", 5))
-            g_port = atoi(line + 5);
-        else if (!strncmp(line, "remote=", 7))
-            snprintf(g_remote, sizeof g_remote, "%s", line + 7);
-        else if (!strncmp(line, "token=", 6))
-            snprintf(g_token, sizeof g_token, "%s", line + 6);
-        else if (!strncmp(line, "hubkey=", 7))
-            snprintf(g_hubkey, sizeof g_hubkey, "%s", line + 7);
-        else if (!strncmp(line, "keyid=", 6) && line[6])
-            snprintf(g_keyid, sizeof g_keyid, "%s", line + 6);
-        else if (!strncmp(line, "profile=", 8) && line[8])
-            snprintf(g_route, sizeof g_route, "android:%s", line + 8);
+    if (deviceinfo_get_details(&d) == BPS_SUCCESS) {
+        if (deviceinfo_details_get_model_name(d))
+            snprintf(name, sizeof name, "%s", deviceinfo_details_get_model_name(d));
+        deviceinfo_free_details(&d);
     }
-    fclose(f);
+    if (!host[0] || !code[0])
+        snprintf(g_pair_msg, sizeof g_pair_msg, "Type the address and the code.");
+    else if (pair_with(host, code, name, g_pair_msg, sizeof g_pair_msg, g_pair_fp, sizeof g_pair_fp) == 0)
+        snprintf(g_pair_msg, sizeof g_pair_msg,
+                 "Paired as \"%s\".\n\nServer fingerprint:\n%s\n\nIt must match the one shown by "
+                 "streamand pair.", g_conf.keyid, g_pair_fp);
+    g_pair_state = g_pair_msg[0] == 'P' && !strncmp(g_pair_msg, "Paired", 6) ? 2 : 3;
+    return NULL;
+}
+
+/* the background service (service.c): notifications in the Hub */
+static void start_service(void)
+{
+    navigator_invoke_invocation_t *inv = NULL;
+    if (navigator_invoke_invocation_create(&inv) != BPS_SUCCESS)
+        return;
+    navigator_invoke_invocation_set_target(inv, "io.github.damianolampisti00.streamand.service");
+    navigator_invoke_invocation_set_action(inv, "io.github.damianolampisti00.streamand.service.START");
+    if (navigator_invoke_invocation_send(inv) != BPS_SUCCESS)
+        logmsg("service start failed\n");
+    navigator_invoke_invocation_destroy(inv);
+}
+
+static void handle_dialog_event(bps_event_t *ev)
+{
+    const char *ctx;
+    if (bps_event_get_code(ev) != DIALOG_RESPONSE || dialog_event_get_dialog_instance(ev) != g_dialog)
+        return;
+    ctx = dialog_event_get_selected_context(ev);
+    if (ctx && !strcmp(ctx, "pair")) {
+        const char *in = dialog_event_get_prompt_input_field(ev);
+        pthread_t t;
+        snprintf(g_pair_input, sizeof g_pair_input, "%s", in ? in : "");
+        g_pair_state = 1;
+        pthread_create(&t, NULL, pair_thread, NULL);
+        pthread_detach(t);
+    } else if (ctx && !strcmp(ctx, "paired")) {
+        set_active(g_active); /* wakes the network thread */
+    } else if (ctx && !strcmp(ctx, "quit"))
+        quit_all();
+    dialog_destroy(g_dialog);
+    g_dialog = 0;
+    if (ctx && !strcmp(ctx, "retry"))
+        show_dialog_prompt(g_pair_msg);
+}
+
+/* called by the main loop: pairing results, a refused key */
+static void pairing_step(void)
+{
+    if (g_pair_state == 2 && !g_dialog) {
+        g_pair_state = 0;
+        snprintf(g_route, sizeof g_route, g_conf.profile[0] ? "android:%s" : "android", g_conf.profile);
+        g_paired = 1;
+        start_service();
+        show_alert(g_pair_msg, "paired");
+    } else if (g_pair_state == 3 && !g_dialog) {
+        g_pair_state = 0;
+        show_alert(g_pair_msg, "retry");
+    } else if (g_refused && !g_dialog && !g_pair_state) {
+        g_refused = 0;
+        show_dialog_prompt("The server refused this phone's key (removed with streamand revoke?).");
+    }
 }
 
 int main(int argc, char **argv)
@@ -1720,12 +1314,15 @@ int main(int argc, char **argv)
 
     rename("data/client.log", "data/client.log.1"); /* the last run's log survives a crash */
     g_log = fopen("data/client.log", "w");
-    read_config();
-    logmsg("StreamAnd client, server %s:%d, route %s\n", g_host[0] ? g_host : "(none)", g_port, g_route);
+    g_paired = read_config() == 0;
+    if (g_conf.profile[0])
+        snprintf(g_route, sizeof g_route, "android:%s", g_conf.profile);
+    logmsg("StreamAnd client, %s, route %s\n", g_paired ? g_conf.host : "not paired", g_route);
     memset(&frame, 0, sizeof frame);
 
     bps_initialize();
     navigator_request_events(0);
+    dialog_request_events(0);
     rc = gl_init();
     if (rc) {
         logmsg("gl_init failed %d\n", rc);
@@ -1734,6 +1331,10 @@ int main(int argc, char **argv)
     yuv_setup();
 
     dbox.ready = dbox.busy = -1;
+    if (g_paired)
+        start_service(); /* in case it is not running (it also starts at boot) */
+    else
+        show_dialog_prompt(NULL);
     pthread_create(&th_net, NULL, net_thread, NULL);
     pthread_create(&th_audio, NULL, audio_thread, NULL);
     pthread_create(&th_decode, NULL, decode_thread, NULL);
@@ -1752,6 +1353,7 @@ int main(int argc, char **argv)
          * something changed: a new frame or the connection colour. In the
          * background it neither draws nor sends.
          */
+        pairing_step();
         t_tick += 1000.0 / 60;
         if (!g_active || t_tick < t - 50)
             t_tick = t; /* in the background or after a stall */
@@ -1769,6 +1371,8 @@ int main(int argc, char **argv)
                     handle_screen_event(ev);
                 else if (bps_event_get_domain(ev) == navigator_get_domain())
                     handle_navigator_event(ev);
+                else if (bps_event_get_domain(ev) == dialog_get_domain())
+                    handle_dialog_event(ev);
                 if (bps_get_event(&ev, 0) != BPS_SUCCESS)
                     break;
             }
@@ -1855,18 +1459,15 @@ int main(int argc, char **argv)
      * its own (ROUTE, then QUIT), once the net thread is done with cn.
      */
     if (g_connected)
-        send_msg(18, (const unsigned char *)"", 0);
-    else {
+        send_msg(MSG_QUIT, (const unsigned char *)"", 0);
+    else if (g_paired) {
         pthread_join(th_net, NULL); /* idle in the background: quit_all() woke it */
-        if (connect_server() == 0) {
-            pthread_mutex_lock(&g_send_lock);
-            g_fd = cn.net.fd;
-            pthread_mutex_unlock(&g_send_lock);
-            send_auth();
-            send_route();
-            send_msg(18, (const unsigned char *)"", 0);
+        g_quit = 0;                 /* the reads below must not give up at once */
+        if (connect_server(g_route) == 0) {
+            send_msg(MSG_QUIT, (const unsigned char *)"", 0);
             conn_close();
         }
+        g_quit = 1;
     }
     logmsg("quit sent\n");
     set_active(0);

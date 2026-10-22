@@ -26,13 +26,17 @@ build=$(git -C "$HERE" rev-list --count HEAD 2>/dev/null || echo 0)
 
 STAGE=$OUT/stage
 rm -rf "$STAGE" && mkdir -p "$STAGE/assets"
-qcc -Vgcc_ntoarmv7le -O2 -Wall -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=softfp \
-    -I"$TP/libjpeg-turbo/include" -I"$TP/mbedtls/include" -I"$TP/opus/include" \
-    "$HERE/src/main.c" -o "$STAGE/streamand" \
+CFLAGS=(-Vgcc_ntoarmv7le -O2 -Wall -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=softfp
+        -I"$TP/libjpeg-turbo/include" -I"$TP/mbedtls/include" -I"$TP/opus/include")
+# the app
+qcc "${CFLAGS[@]}" "$HERE/src/main.c" "$HERE/src/net.c" -o "$STAGE/streamand" \
     "$TP/libjpeg-turbo/lib/armv7/libjpeg-turbo.a" "$TP/mbedtls/lib/armv7/libmbedtls_all.a" \
     "$TP/opus/lib/libopus.a" \
     -lbps -lscreen -lEGL -lGLESv2 -lasound -lsocket -lm -lclipboard
-ntoarmv7-strip "$STAGE/streamand"
+# its background service (notifications)
+qcc "${CFLAGS[@]}" "$HERE/src/service.c" "$HERE/src/net.c" -o "$STAGE/streamand-service" \
+    "$TP/mbedtls/lib/armv7/libmbedtls_all.a" -lbps -lsocket -lm
+ntoarmv7-strip "$STAGE/streamand" "$STAGE/streamand-service"
 sed "s:<buildId>[0-9]*</buildId>:<buildId>$build</buildId>:" "$DESC" > "$STAGE/bar-descriptor.xml"
 cp "$HERE/bar/icon.png" "$STAGE/"
 cp "$HERE/bar/cover.png" "$HERE/assets/cacert.pem" "$STAGE/assets/"
