@@ -9,6 +9,8 @@ case "$(uname -s)" in
 MINGW* | MSYS* | CYGWIN*) HOST_OS=windows BBNDK=${BBNDK:-/c/bbndk} HOSTDIR=win32/x86 ;;
 *) HOST_OS=linux BBNDK=${BBNDK:-$HOME/bbndk} HOSTDIR=linux/x86 ;;
 esac
+# the system ssh too: the SDK ships an old one
+SYS_SSH=$(command -v ssh)
 export QNX_HOST=${QNX_HOST:-$BBNDK/ndk/host_10_3_1_12/$HOSTDIR}
 export QNX_TARGET=${QNX_TARGET:-$BBNDK/ndk/target_10_3_1_995/qnx6}
 export PATH=$QNX_HOST/usr/bin:$PATH

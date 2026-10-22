@@ -61,7 +61,7 @@ echo "Created $BAR"
 [ $INSTALL = 1 ] || exit 0
 : "${PHONE_IP:?set PHONE_IP to the phone\'s address}" "${SSH_KEY:?set SSH_KEY to the phone\'s root key}"
 # BB10's sshd only speaks these old algorithms
-SSH=(ssh -i "$SSH_KEY" -o HostKeyAlgorithms=ssh-rsa -o PubkeyAcceptedAlgorithms=ssh-rsa
+SSH=("${SYS_SSH:-ssh}" -i "$SSH_KEY" -o HostKeyAlgorithms=ssh-rsa -o PubkeyAcceptedAlgorithms=ssh-rsa
      -o KexAlgorithms=diffie-hellman-group14-sha1 -o Ciphers=aes128-cbc -o MACs=hmac-sha1
      -o ConnectTimeout=10 $SSH_OPTS root@$PHONE_IP)
 DL=/accounts/1000/shared/downloads
