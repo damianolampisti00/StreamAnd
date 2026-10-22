@@ -5,7 +5,8 @@
 Use a modern Android app on a BlackBerry 10 phone. The app runs on a real
 Android phone or tablet at home, connected by USB to a Linux computer;
 StreamAnd streams its screen and sound to a native BB10 client and sends
-your touches and keys back.
+your touches and keys back. The app's notifications reach the BlackBerry
+Hub, and tapping one opens that app.
 
 ```
 BlackBerry 10 phone ── Wi-Fi / tunnel ──> Linux server ── USB (adb) ──> Android device
@@ -14,9 +15,9 @@ BlackBerry 10 phone ── Wi-Fi / tunnel ──> Linux server ── USB (adb) 
                                            streamand bridge (optional)    sndcpy)
 ```
 
-> **Status: early alpha (0.1).** It works daily for its author, but setup is
-> still manual (SSH and a config file on the phone). Pairing, TLS on the
-> home network and an installer are planned; see [the roadmap](#roadmap).
+> **Status: alpha (0.2).** It works daily for its author. Phones pair with a
+> one-time code and talk TLS to the server; an installer is still to come,
+> see [the roadmap](#roadmap).
 
 ## What you need
 
@@ -52,7 +53,8 @@ from `server/profiles.example.json`):
 ```json
 {
   "myapp": {"app": "com.example.app", "title": "My app",
-            "dpi": 200, "font_scale": 1.3, "restart": true, "keep_app": false, "audio": false}
+            "dpi": 200, "font_scale": 1.3, "restart": true, "keep_app": false,
+            "audio": false, "notify": true}
 }
 ```
 
@@ -64,6 +66,7 @@ from `server/profiles.example.json`):
 | `restart` | force-stop the app at the start, so it lays out for the new size |
 | `keep_app` | leave it running at the end (otherwise it is force-stopped, so it does not stay unlocked) |
 | `audio` | stream its sound (mutes the device's own speaker during the session) |
+| `notify` | send its notifications to the phone's Hub |
 
 Start the services (systemd user units):
 
@@ -74,16 +77,20 @@ systemctl --user enable --now streamand-hub streamand-android
 loginctl enable-linger "$USER"            # keep them running when you log out
 ```
 
-Then make a key for the phone app. The first profile is the default; a key
-can also be limited to one profile:
+Allow TCP port 3970 from your home network in your firewall. The first
+profile is the default one. Other commands:
 
-```sh
-~/.local/share/streamand/venv/bin/streamand keys add phone              # default profile
-~/.local/share/streamand/venv/bin/streamand keys add phone2 --profile myapp
-```
+| command | |
+|---|---|
+| `streamand pair [--profile X]...` | a one-time code to pair a phone (10 minutes) |
+| `streamand devices` | the paired phones |
+| `streamand revoke <id>` | remove a phone and end its connections now |
+| `streamand stop-all` | end every session and connection now |
+| `streamand cert` | the server's certificate fingerprint |
+| `streamand remote wss://...` | the tunnel address given to phones when they pair |
 
-It prints the lines to put in the phone's configuration (below). Allow TCP
-port 3970 from your home network in your firewall.
+Who connected, when and to what is logged in
+`~/.local/share/streamand/audit.log`.
 
 ## Client
 
@@ -94,23 +101,22 @@ development-mode package:
 - **Without root:** install it with DBBT over USB, with Development Mode on.
 - **With root** (AutoRoot): `PHONE_IP=… SSH_KEY=… bash client/build.sh --install`.
 
-Open StreamAnd once: it creates `data/streamand.conf` in its sandbox
-(`/accounts/1000/appdata/io.github.damianolampisti00.streamand.*/data/`).
-Fill it in (over SSH on a rooted phone, for now):
-
-```
-host=<the server's address on your home network>
-port=3970
-keyid=phone
-hubkey=<the secret printed by "streamand keys add">
-profile=
-remote=
-token=
-```
+**Pairing.** On the server run `streamand pair`: it prints the server's
+address and a code like `ABCD-EFGH-JKM`. Open StreamAnd on the phone: it asks
+for them (type `address code`; add `:port` if it is not 3970). It then shows
+the server's fingerprint, which must match the one `streamand pair` printed.
+The code works once, for 10 minutes.
 
 Keys on the phone: the keyboard types into the app; **Alt+Backspace** =
 Android Back, **Alt+Space** = bring the app back to the front. Closing the
 app from its Active Frame ends the session on the device at once.
+
+**Notifications.** The app installs a small background service that starts
+with the phone, keeps one quiet connection to the server (a ping every 4.5
+minutes at home, 50 s through a tunnel) and puts the notifications of the
+profiles with `"notify": true` in the Hub, with your notification profile's
+sound. Tapping one opens StreamAnd on that app. What arrives while the phone
+is away comes when it is back.
 
 ## Away from home (optional)
 
@@ -118,22 +124,24 @@ app from its Active Frame ends the session on the device at once.
 accepts WebSocket connections with a bearer token (created in
 `~/.local/share/streamand/remote_token`). Publish it through a tunnel that
 gives you HTTPS, for example Tailscale Funnel or a Cloudflare Tunnel with
-your own domain, then on the phone:
+your own domain, then tell the server its address before pairing:
 
-```
-remote=wss://<your tunnel's host>/streamand
-token=<the content of remote_token>
+```sh
+streamand remote wss://<your tunnel's host>/streamand
 ```
 
-The phone tries the home server first and the tunnel when it is not
-reachable. Through a tunnel the connection still needs a valid `hubkey`.
+Phones paired from then on get the address and the token. They try the
+home server first and the tunnel when it is not reachable; through the
+tunnel they still authenticate with their own key, bound to the server's
+certificate.
 
 ## Security
 
 Read [SECURITY.md](SECURITY.md) before using it with anything sensitive. In
-short: whoever has a key can see and use the app on your Android device; on
-the home network the stream is **not encrypted** yet; `adb` must never be
-reachable from the network.
+short: whoever has a paired phone can see and use the app on your Android
+device, so revoke a lost phone at once; notifications in the Hub can show
+private text on the lock screen (BlackBerry's notification settings decide);
+`adb` must never be reachable from the network.
 
 ## Please read
 
@@ -146,10 +154,9 @@ reachable from the network.
 
 ## Roadmap
 
-1. Robustness: several Android devices (`adb -s`), safer settings restore,
-   tests.
-2. Pairing with a one-time code instead of editing the config file; TLS on
-   the home network with a pinned certificate; revocable per-phone keys.
+1. ~~Robustness: several Android devices, safer settings restore, tests.~~
+2. ~~Pairing, TLS with a pinned certificate, revocable per-phone keys,
+   notifications in the Hub.~~
 3. Other BB10 screens and touch-only typing (virtual keyboard).
 4. Installer script and packages (AUR, Debian, Raspberry Pi OS).
 

@@ -1,6 +1,25 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (unreleased)
+
+Security and notifications (phase 2):
+
+- The hub speaks TLS on 3970 (self-signed ECDSA P-256 certificate, made on
+  first start; ChaCha20 preferred for BB10 CPUs). Phones pin its key.
+- Pairing: `streamand pair` opens a one-time code; the app asks for the
+  address and the code in a native dialog and saves its own key. A refused
+  key opens the dialog again.
+- AUTH v2: a server challenge, the proof bound to the pinned key.
+- `streamand devices / revoke / stop-all / remote / cert`, and an audit log.
+- Notifications: the server reads the Android device's notifications for
+  profiles with `"notify": true`; a background service on the phone puts
+  them in the Hub (tapping one opens that profile), pings every 4.5 minutes
+  at home, reconnects on network changes and gets what it missed.
+- The client is split into `net.c` (shared), `main.c` (the app) and
+  `service.c` (the background service).
+- Protocol version 2 (docs/protocol.md); v1 only on an optional legacy port.
+
+## 0.1.1 (unreleased)
 
 Robustness (phase 1):
 

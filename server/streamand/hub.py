@@ -215,7 +215,7 @@ class Session:
             return await self.deny('pairing only at home')
         if len(body) < 1 + 16 + 32 + 1 or body[0] != 1:
             return await self.deny('bad PAIR')
-        nonce, mac, name = body[1:17], body[17:49], body[49:].decode('utf-8', 'replace')[:40]
+        nonce, mac, name = body[1:17], body[17:49], body[49:].decode('utf-8', 'replace')
         spki = security.spki_hash()
         got = security.pair(mac, nonce, name, spki)
         if not got:

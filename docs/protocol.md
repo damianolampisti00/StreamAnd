@@ -1,51 +1,78 @@
-# StreamAnd protocol, version 1
+# StreamAnd protocol, version 2
 
-One TCP connection per phone (hub port 3970), or the same byte stream inside
-a WebSocket through the bridge. All numbers are little-endian.
+Phones connect to the hub over TLS (port 3970), or through the bridge: a
+WebSocket over the tunnel's TLS carrying the same byte stream. All numbers
+are little-endian.
 
 Every message: `u32 len` (bytes that follow, the type included) · `u8 type` ·
 payload.
 
-## Connection
+## Hub listeners
 
-1. The phone connects and sends **AUTH** (type 20) within 3 s.
-2. Right after it, **ROUTE** (type 17): `android` (the server's default app
-   profile) or `android:<profile>`.
-3. The hub checks the key and that it may open that route, then hands the
-   socket (with any bytes it already read after ROUTE) to the Android
-   service with `SCM_RIGHTS`. From there the phone talks to the service.
-4. The phone then sends **CAPS** (type 21) and, optionally, **CLIPBOARD**
-   (type 19).
+| where | transport | accepts |
+|---|---|---|
+| all interfaces, 3970 | TLS 1.2+ (self-signed ECDSA P-256; ChaCha20-Poly1305 preferred) | AUTH2, PAIR |
+| 127.0.0.1, 3973 | plain TCP, for the bridge | AUTH2 |
+| `STREAMAND_LEGACY_PORT` (off by default) | plain TCP | AUTH (v1), AUTH2 |
 
-On a refusal the hub waits 2 s, sends HELLO and one FRAME with a message,
-stops writing and closes after about 5 s. After 5 refusals within 60 s an
-address is ignored (connections closed at once) until that window has
-passed; the bridge's address never is.
+Phones do not trust a certificate authority for the hub: they pin the
+SHA-256 of the certificate's SubjectPublicKeyInfo (the "pin", shown as a
+fingerprint by `streamand cert`), saved at pairing.
 
-### AUTH (type 20, client → hub)
+## Pairing
 
-`u8 version` (1) · `u8 n` · key id (n ASCII bytes) · `u64 unix time` ·
-16-byte nonce · HMAC-SHA256(secret, `"s3ds-auth1"` + all the fields before).
+`streamand pair` opens a one-time code (11 characters from
+`23456789ABCDEFGHJKMNPQRSTUVWXYZ`, shown as `XXXX-XXXX-XXX`) for 10 minutes.
 
-The magic string is version 1's historical name and is kept for
-compatibility. The hub refuses an unknown id, a wrong HMAC, a clock more than
-10 minutes off and a nonce it has already seen. The secret itself never
-travels.
+1. The phone connects with TLS, accepting any certificate, and computes the
+   pin of the one it got.
+2. It sends **PAIR** (27): `u8 version` (1) · 16-byte nonce · 32-byte proof ·
+   phone name (UTF-8), where proof = HMAC-SHA256(code without dashes,
+   uppercase; `"streamand-pair1"` · pin · nonce · name).
+3. The hub checks the proof against its own pin. A man in the middle shows
+   another certificate, so its proof fails at the real hub.
+4. On success: **PAIRED** (28) `0x00` · JSON `{"keyid", "hubkey", "pin",
+   "port", "remote", "token"}`; the phone checks that `pin` is what it saw
+   and saves everything. On failure: PAIRED `0x01`, then a notice.
 
-Keys live in `hub_keys` on the server: one line per app,
-`<id> <secret> <scope>[,<scope>]`. The scope `route:android` opens ROUTE
-`android`; `route:android:<profile>` opens that profile.
+The code works once; 3 wrong proofs close it. The key is created only after a
+valid proof. Pairing is refused on the bridge's port. Keys made by pairing
+open every profile (`route:android`, `route:android:*`) and `route:notify`,
+or only the profiles given to `streamand pair --profile`.
 
-### Hand-over (hub → service, Unix socket)
+## Authentication (AUTH v2)
 
-`0x03` · `u8 flags` (bit 0: the phone came through the bridge) · `u8 n` ·
-profile name (empty: the default profile) · early bytes. The phone's socket
-travels as the ancillary file descriptor. The service still accepts the
-older forms `0x01` + early bytes and `0x02` · `u8 n` · profile · early bytes.
+1. Phone → hub **AUTH2** (24): `u8 version` (2) · `u8 n` · key id.
+2. Hub → phone **CHALLENGE** (25): 32 random bytes.
+3. Phone → hub **PROOF** (26): HMAC-SHA256(secret, `"streamand-auth2"` ·
+   challenge · pin · key id).
 
-Connections from 127.0.0.1/::1, or from the addresses in
-`STREAMAND_BRIDGE_PEERS`, count as coming through the bridge (lower audio
-bitrate, larger buffers).
+The challenge makes replays useless; the pin binds the proof to our server,
+also through the tunnel (where the phone sees the tunnel's certificate, not
+the hub's). Then the phone sends **ROUTE** (17): `android` (the default
+profile), `android:<profile>`, or `notify` (the notification channel). The
+hub checks the key's scopes: `route:<name>`, and `route:android:*` for every
+profile.
+
+A refusal: after 2 s the hub sends HELLO and one FRAME with a message, stops
+writing and closes after about 5 s. After 5 refusals within 60 s an address
+is ignored (connections closed at once) until that window has passed; the
+bridge's address never is.
+
+AUTH v1 (20) exists only on the legacy port: `u8 version` (1) · `u8 n` · key
+id · `u64 unix time` · 16-byte nonce · HMAC-SHA256(secret, `"s3ds-auth1"` ·
+all the fields before).
+
+## Hand-over (hub → service, Unix socket)
+
+The hub relays every connection (a TLS session can't be passed to another
+process): it makes a socket pair and hands one end to the service with
+`SCM_RIGHTS`, with `0x03` · `u8 flags` · `u8 n` · profile name (empty: the
+default profile). Flags: bit 0 the phone came through the bridge (lower
+audio bitrate, larger buffers), bit 1 the notification channel. The service
+still accepts the older forms `0x01` + early bytes and `0x02` · `u8 n` ·
+profile · early bytes. Without a file descriptor, `0x10stop` ends every
+session and connection (`streamand stop-all`, `streamand revoke`).
 
 ## Server → client
 
@@ -56,6 +83,10 @@ bitrate, larger buffers).
 | 3 | AUDIO | `u32 seq` · `u16 frames` · PCM s16 stereo interleaved |
 | 4 | MODE | `u8 mode`: 1 = an Android app (the keyboard types text) |
 | 23 | AUDIO_OPUS | `u32 seq` · one Opus packet (20 ms, 48 kHz stereo) |
+| 25 | CHALLENGE | see above |
+| 28 | PAIRED | see above |
+| 29 | NOTIFY | `u32 seq` · JSON, see below |
+| 32 | PONG | none |
 
 ### FRAME screens
 
@@ -92,9 +123,11 @@ first FRAME is always whole.
 | 17 | ROUTE | route name, UTF-8 |
 | 18 | QUIT | none: the app was closed, end the device session now |
 | 19 | CLIPBOARD | the phone's clipboard, UTF-8, at most 4000 bytes |
-| 20 | AUTH | see above |
 | 21 | CAPS | `u32 flags`: 1 `CAP_REGIONS`, 2 `CAP_HALF`, 4 `CAP_COMPOSITE`, 8 `CAP_ODD_MOVE`, 16 `CAP_OPUS` |
 | 22 | REFRESH | none: send a whole picture |
+| 24, 26, 27 | AUTH2, PROOF, PAIR | see above |
+| 30 | NOTIFY_ACK | `u32 seq`: the last notification the phone has |
+| 31 | PING | none |
 
 Types 12–14 are reserved.
 
@@ -104,6 +137,24 @@ Types 12–14 are reserved.
 - KEY: Backspace, Enter, Delete, Tab, the arrows and Escape become Android
   keys; printable characters become text (non-ASCII ones are pasted).
 - On the phone: Alt+Backspace = NAV 1, Alt+Space = NAV 3.
+
+## Notifications (ROUTE `notify`)
+
+The service reads the Android device's notifications (`dumpsys notification
+--noredact` over adb, every 4 s) for the profiles with `"notify": true`.
+Ongoing ones, foreground services and group summaries are skipped; what was
+there when the service started is not sent.
+
+- The phone's first message is **NOTIFY_ACK** with the last sequence number
+  it has; the server resends the newer events it still holds (the last 200),
+  then sends new ones as they come. A number higher than the server's (the
+  server restarted) counts as 0.
+- **NOTIFY**: `u32 seq` · `{"id", "profile", "app", "title", "text", "time",
+  "removed"}`. `id` is stable for one Android notification (an update has the
+  same id); `removed` true: it went away on the device.
+- The phone pings (**PING** → **PONG**); the server drops a channel silent for
+  15 minutes. The BB10 service pings every 4.5 minutes at home and every 50 s
+  through a tunnel.
 
 ## Device session
 
@@ -121,15 +172,17 @@ During a session the service:
 - for profiles with audio, mutes the device's speaker and captures what apps
   play with sndcpy.
 
-The original values are saved first (`device_state.json`, `volume_state`)
-and restored at the end, or at the next start after a crash. At the end the
-app is force-stopped unless the profile says `keep_app`, so it does not stay
-unlocked on the device.
+The original values (and the user's own `wm size` / `wm density`) are saved
+first (`device_state.json`, `volume_state`) and restored at the end; the state
+is deleted only once every value reads back as saved, so a device that went
+away is restored when it is back. At the end the app is force-stopped unless
+the profile says `keep_app`, so it does not stay unlocked on the device.
 
 ## Bridge (away from home)
 
 `GET /streamand` with `Authorization: Bearer <token>` and a WebSocket
-upgrade, on 127.0.0.1:3971 behind a tunnel. Downlink: binary messages of any
-size, read as one stream with the same format as TCP. Uplink: one masked
-binary message per protocol message. The connection then goes through AUTH
-like any other.
+upgrade, on 127.0.0.1:3971 behind a tunnel; the bridge connects to the hub's
+local port. Downlink: binary messages of any size, read as one stream with
+the same format as TCP. Uplink: one masked binary message per protocol
+message. The connection then goes through AUTH v2 like any other (pairing is
+not possible this way).
