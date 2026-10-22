@@ -95,8 +95,8 @@ say "Downloading the Android-side programs (checked by SHA-256)"
 say "Settings in $CONF"
 mkdir -p "$CONF"
 if [ ! -f "$CONF/profiles.json" ]; then
-    cp "$HERE/server/profiles.example.json" "$CONF/profiles.json"
-    echo "profiles.json created from the example: put your apps in it."
+    echo '{}' > "$CONF/profiles.json"
+    echo "No apps yet: add them from the phone (swipe down, \"Add an app\") or with streamand apps add."
 fi
 [ -f "$CONF/env" ] || cp "$HERE/server/streamand.env.example" "$CONF/env"
 set_env() { # key value: replace or add a line in the env file
@@ -140,9 +140,9 @@ P=$(grep -E '^STREAMAND_PORT=' "$CONF/env" | cut -d= -f2)
 cat <<EOF
 
 Next:
-  1. Put your apps in $CONF/profiles.json
-     (then: systemctl --user restart streamand-android)
-  2. Open TCP port ${P:-3970} to your home network, e.g. with ufw:
+  1. Open TCP port ${P:-3970} to your home network, e.g. with ufw:
      sudo ufw allow from <your network, like 192.168.x.0/24> to any port ${P:-3970} proto tcp
-  3. Pair a phone: $VENV/bin/streamand pair
+  2. Pair a phone: $VENV/bin/streamand pair
+  3. On the phone, swipe down from the top and choose "Add an app"
+     (or here: $VENV/bin/streamand apps, then streamand apps add <package>)
 EOF

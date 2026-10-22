@@ -39,7 +39,7 @@ FAIL_LIMIT, FAIL_WINDOW = 5, 60  # refusals per address before it is ignored for
 # the bridge's own connections (never rate-limited: its bearer token comes first)
 BRIDGE_PEERS = {'127.0.0.1', '::1', '::ffff:127.0.0.1'} | {
     a.strip() for a in os.environ.get('STREAMAND_BRIDGE_PEERS', '').split(',') if a.strip()}
-FLAG_REMOTE, FLAG_NOTIFY = 1, 2  # hand-over flags
+FLAG_REMOTE, FLAG_NOTIFY, FLAG_MANAGE = 1, 2, 4  # hand-over flags
 _seen_nonces, _nonce_lock = {}, threading.Lock()
 _fails = {}
 _open = [0]
@@ -193,7 +193,7 @@ class Session:
             return await self.deny('no ROUTE')
         if not allowed(name, scopes):
             return await self.deny('route %r not allowed' % name)
-        await self.connect(name, routes, first)
+        await self.connect(name, routes, first, scopes)
 
     async def auth2(self, body):
         """u8 version (2) · u8 n · key id; then CHALLENGE and PROOF"""
@@ -237,11 +237,12 @@ class Session:
         audit('paired', self.addr, kid, name)
         await self.close_gently(2)
 
-    async def connect(self, name, routes, first):
+    async def connect(self, name, routes, first, scopes):
         service = name.partition(':')[0]
         path = routes.get(name) or routes.get(service)
         flags = (FLAG_REMOTE if self.kind == 'local' or self.addr in BRIDGE_PEERS else 0) | (
-            FLAG_NOTIFY if name == 'notify' else 0)
+            FLAG_NOTIFY if name == 'notify' else 0) | (
+            FLAG_MANAGE if 'route:android:*' in scopes else 0)  # may add and remove apps
         mine, theirs = socket.socketpair()
         try:
             if not path:

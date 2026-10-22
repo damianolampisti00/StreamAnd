@@ -24,6 +24,8 @@ PAIR, PAIRED = 27, 28                  # client -> hub, hub -> client
 NOTIFY, NOTIFY_ACK, PING, PONG = 29, 30, 31, 32
 # server -> client, after HELLO: the app profiles the phone can switch to
 APPS = 33
+# managing the profiles from a phone (keys that open every profile)
+LIST_APPS, INSTALLED, ADD_APP, REMOVE_APP = 34, 35, 36, 37  # c->s, s->c, c->s, c->s
 # 12-14 (SCREEN, SPEED, RESUME) are reserved: used by other clients of the
 # same protocol, never by the Android client
 

@@ -20,7 +20,8 @@
  * Keys: the keyboard types into the app (symbols as the phone produces them,
  * Alt included); Alt+Backspace = Android BACK, Alt+Space = bring the app back
  * to the front, Alt+A (or a swipe down from the top) = the list of apps on
- * the server, to switch to another one. Touch works on the whole picture.
+ * the server, to switch to another one, or to add one of the Android
+ * device's apps (or remove one). Touch works on the whole picture.
  *
  * Settings: data/streamand.conf, written by pairing (net.h). The first
  * start, or a key the server refuses, opens the pairing dialog: the server's
@@ -74,7 +75,14 @@ static char g_route[80] = "android";  /* ROUTE: "android" or "android:<profile>"
 #define MAX_APPS 16
 static pthread_mutex_t g_apps_m = PTHREAD_MUTEX_INITIALIZER;
 static char g_app_name[MAX_APPS][64], g_app_title[MAX_APPS][80], g_app_current[64];
-static int g_apps_n;
+static int g_apps_n, g_apps_manage; /* manage: this phone may add and remove apps */
+static char g_app_added[64];       /* the server made this profile for us: switch to it */
+
+/* the Android device's apps (INSTALLED, asked for with LIST_APPS) */
+#define MAX_INSTALLED 200
+static char g_inst_pkg[MAX_INSTALLED][96], g_inst_title[MAX_INSTALLED][80];
+static int g_inst_n;
+static volatile int g_inst_ready; /* arrived: the main loop shows them */
 static volatile int g_paired;         /* settings complete: connect */
 static volatile int g_refused;        /* the server refused our key: pair again */
 static volatile int g_active = 1;     /* app in foreground: stay connected */
@@ -232,6 +240,9 @@ static void parse_apps(const char *json)
     pthread_mutex_lock(&g_apps_m);
     if (json_str(json, "current", g_app_current, sizeof g_app_current))
         g_app_current[0] = 0;
+    g_apps_manage = strstr(json, "\"manage\": true") != NULL;
+    if (json_str(json, "added", g_app_added, sizeof g_app_added))
+        g_app_added[0] = 0;
     while (p && n < MAX_APPS && (p = strchr(p, '{'))) {
         const char *end = strchr(p, '}');
         size_t len;
@@ -250,6 +261,35 @@ static void parse_apps(const char *json)
     g_apps_n = n;
     pthread_mutex_unlock(&g_apps_m);
     logmsg("%d apps on the server, current %s\n", n, g_app_current);
+}
+
+/* INSTALLED: {"apps": [{"package", "title", "system", "added"}...]}; the
+ * ones already added are left out */
+static void parse_installed(const char *json)
+{
+    const char *p = strstr(json, "\"apps\"");
+    char obj[400];
+    int n = 0;
+    pthread_mutex_lock(&g_apps_m);
+    while (p && n < MAX_INSTALLED && (p = strchr(p, '{'))) {
+        const char *end = strchr(p, '}');
+        size_t len;
+        if (!end)
+            break;
+        len = (size_t)(end - p + 1) < sizeof obj ? (size_t)(end - p + 1) : sizeof obj - 1;
+        memcpy(obj, p, len);
+        obj[len] = 0;
+        p = end + 1;
+        if (strstr(obj, "\"added\": true") ||
+            json_str(obj, "package", g_inst_pkg[n], sizeof g_inst_pkg[n]) ||
+            json_str(obj, "title", g_inst_title[n], sizeof g_inst_title[n]))
+            continue;
+        n++;
+    }
+    g_inst_n = n;
+    pthread_mutex_unlock(&g_apps_m);
+    g_inst_ready = 1;
+    logmsg("%d apps on the device to add\n", n);
 }
 
 static void *net_thread(void *arg)
@@ -293,6 +333,9 @@ static void *net_thread(void *arg)
             switch (type) {
             case MSG_APPS: /* the server's profiles */
                 parse_apps((const char *)body);
+                break;
+            case MSG_INSTALLED: /* the device's apps, after "Add an app" */
+                parse_installed((const char *)body);
                 break;
             case 1: /* HELLO, optionally followed by the app's title */
                 if (len - 1 >= 8) {
@@ -1318,12 +1361,35 @@ static void start_service(void)
     navigator_invoke_invocation_destroy(inv);
 }
 
-/* the list of apps: the server's profiles, the current one selected */
-static int g_menu_open;
+/* the list of apps: the server's profiles, the current one selected, then
+ * (for a phone that may) "Add an app" and "Remove an app" */
+enum { MENU_NONE, MENU_APPS, MENU_ADD, MENU_REMOVE };
+static int g_menu_open, g_menu_extra; /* g_menu_extra: index of "Add an app" (-1: none) */
+static void choose_app(int i);
+
+/* a tap only selects, Open confirms: the finger of the swipe that opened the
+ * list lifts over its first row, and with "close on selection" that release
+ * picked it */
+
+static void show_list(int kind, const char *title, const char **items, int n, int sel, const char *ok)
+{
+    dialog_create_popuplist(&g_dialog);
+    dialog_set_title_text(g_dialog, title);
+    dialog_set_popuplist_items(g_dialog, items, n);
+    if (sel >= 0)
+        dialog_set_popuplist_selected_indices(g_dialog, &sel, 1);
+    dialog_set_popuplist_cancel_on_selection(g_dialog, false);
+    dialog_add_button(g_dialog, "Cancel", true, "cancel", true);
+    dialog_add_button(g_dialog, ok, true, "open", true);
+    dialog_set_group_id(g_dialog, g_group);
+    g_menu_open = kind;
+    if (dialog_show(g_dialog) != BPS_SUCCESS)
+        logmsg("dialog: %s\n", strerror(errno));
+}
 
 static void show_app_menu(void)
 {
-    const char *items[MAX_APPS];
+    const char *items[MAX_APPS + 2];
     int i, n, sel = 0;
     if (g_dialog || !g_paired)
         return;
@@ -1334,23 +1400,71 @@ static void show_app_menu(void)
         if (!strcmp(g_app_name[i], g_app_current))
             sel = i;
     }
+    g_menu_extra = -1;
+    if (g_apps_manage) {
+        g_menu_extra = n;
+        items[n++] = "+ Add an app...";
+        if (g_apps_n)
+            items[n++] = "- Remove an app...";
+    }
     pthread_mutex_unlock(&g_apps_m);
     if (n < 1)
         return; /* not connected yet: the server has not told us */
-    /* a tap only selects, Open confirms: the finger of the swipe that
-     * opened the list lifts over its first row, and with "close on
-     * selection" that release picked it */
-    dialog_create_popuplist(&g_dialog);
-    dialog_set_title_text(g_dialog, "Apps");
-    dialog_set_popuplist_items(g_dialog, items, n);
-    dialog_set_popuplist_selected_indices(g_dialog, &sel, 1);
-    dialog_set_popuplist_cancel_on_selection(g_dialog, false);
-    dialog_add_button(g_dialog, "Cancel", true, "cancel", true);
-    dialog_add_button(g_dialog, "Open", true, "open", true);
-    dialog_set_group_id(g_dialog, g_group);
-    g_menu_open = 1;
-    if (dialog_show(g_dialog) != BPS_SUCCESS)
-        logmsg("dialog: %s\n", strerror(errno));
+    show_list(MENU_APPS, "Apps", items, n, g_apps_n ? sel : -1, "Open");
+}
+
+/* the device's apps that are not on the list yet (they arrived: INSTALLED) */
+static void show_add_menu(void)
+{
+    const char *items[MAX_INSTALLED];
+    int i, n;
+    pthread_mutex_lock(&g_apps_m);
+    n = g_inst_n;
+    for (i = 0; i < n; i++)
+        items[i] = g_inst_title[i];
+    pthread_mutex_unlock(&g_apps_m);
+    if (!n) {
+        show_alert("All the device's apps are already on the list.", "ok");
+        return;
+    }
+    show_list(MENU_ADD, "Add an app", items, n, -1, "Add");
+}
+
+static void show_remove_menu(void)
+{
+    const char *items[MAX_APPS];
+    int i, n;
+    pthread_mutex_lock(&g_apps_m);
+    n = g_apps_n;
+    for (i = 0; i < n; i++)
+        items[i] = g_app_title[i];
+    pthread_mutex_unlock(&g_apps_m);
+    show_list(MENU_REMOVE, "Remove an app", items, n, -1, "Remove");
+}
+
+/* the main loop: the device's list arrived, or the server added an app */
+static void menu_step(void)
+{
+    char added[64] = "";
+    int i;
+    if (g_dialog)
+        return;
+    if (g_inst_ready) {
+        g_inst_ready = 0;
+        show_add_menu();
+        return;
+    }
+    pthread_mutex_lock(&g_apps_m);
+    if (g_app_added[0]) {
+        snprintf(added, sizeof added, "%s", g_app_added);
+        g_app_added[0] = 0;
+    }
+    pthread_mutex_unlock(&g_apps_m);
+    if (!added[0])
+        return;
+    for (i = 0; i < g_apps_n; i++)
+        if (!strcmp(g_app_name[i], added))
+            choose_app(i); /* the new app, at once */
 }
 
 /* switch to profile i of the list (and remember it for the next start) */
@@ -1382,15 +1496,38 @@ static void handle_dialog_event(bps_event_t *ev)
         return;
     ctx = dialog_event_get_selected_context(ev);
     if (g_menu_open) {
-        int *idx = NULL, n = 0;
+        int *idx = NULL, n = 0, kind = g_menu_open, i = -1;
         g_menu_open = 0;
         if (ctx && !strcmp(ctx, "open") &&
             dialog_event_get_popuplist_selected_indices(ev, &idx, &n) == BPS_SUCCESS && n > 0)
-            choose_app(idx[0]);
+            i = idx[0];
         if (idx)
             bps_free(idx);
         dialog_destroy(g_dialog);
         g_dialog = 0;
+        if (i < 0)
+            return;
+        if (kind == MENU_APPS && g_menu_extra >= 0 && i == g_menu_extra) {
+            send_msg(MSG_LIST_APPS, (const unsigned char *)"", 0); /* INSTALLED comes back */
+            logmsg("asking for the device's apps\n");
+        } else if (kind == MENU_APPS && g_menu_extra >= 0 && i == g_menu_extra + 1)
+            show_remove_menu();
+        else if (kind == MENU_APPS)
+            choose_app(i);
+        else if (kind == MENU_ADD && i < g_inst_n) {
+            send_msg(MSG_ADD_APP, (const unsigned char *)g_inst_pkg[i], strlen(g_inst_pkg[i]));
+            logmsg("adding %s\n", g_inst_pkg[i]);
+        } else if (kind == MENU_REMOVE && i < g_apps_n) {
+            char name[64];
+            snprintf(name, sizeof name, "%s", g_app_name[i]);
+            send_msg(MSG_REMOVE_APP, (const unsigned char *)name, strlen(name));
+            logmsg("removing %s\n", name);
+            if (!strcmp(name, g_app_current)) { /* the one on screen: back to the server's default */
+                g_conf.profile[0] = 0;
+                write_config();
+                snprintf(g_route, sizeof g_route, "android");
+            }
+        }
         return;
     }
     if (ctx && !strcmp(ctx, "pair")) {
@@ -1482,6 +1619,7 @@ int main(int argc, char **argv)
          * background it neither draws nor sends.
          */
         pairing_step();
+        menu_step();
         t_tick += 1000.0 / 60;
         if (!g_active || t_tick < t - 50)
             t_tick = t; /* in the background or after a stall */

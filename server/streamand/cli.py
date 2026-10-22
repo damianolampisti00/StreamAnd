@@ -14,6 +14,10 @@
   streamand remote <wss://...>  the tunnel address given to phones when pairing
                                 ("none" to clear)
   streamand cert                the server certificate's fingerprint
+  streamand apps                the Android device's apps (+ = a profile already)
+  streamand apps add <package> [--title T] [--no-audio] [--no-notify] [--keep]
+  streamand apps remove <profile>
+                                (phones can do the same: swipe down, "Add an app")
   streamand keys add <id> [--profile <name>]... [--default]
                                 a key made by hand (for clients without pairing)
   streamand fetch-deps          download scrcpy-server and sndcpy (checked by SHA-256)
@@ -104,6 +108,42 @@ def cmd_keys(argv):
         print('Key "%s" removed.' % a.id)
 
 
+def cmd_apps(argv):
+    from . import android, apps
+    ap = argparse.ArgumentParser(prog='streamand apps')
+    sub = ap.add_subparsers(dest='op')
+    p = sub.add_parser('add')
+    p.add_argument('package')
+    p.add_argument('--title')
+    p.add_argument('--no-audio', action='store_true')
+    p.add_argument('--no-notify', action='store_true')
+    p.add_argument('--keep', action='store_true', help='leave the app open when the session ends')
+    p = sub.add_parser('remove')
+    p.add_argument('profile')
+    a = ap.parse_args(argv)
+    if a.op == 'remove':
+        if not apps.remove(a.profile):
+            sys.exit('no profile "%s"' % a.profile)
+        print('Profile "%s" removed.' % a.profile)
+        return
+    try:
+        found = apps.installed(android.adb_any)
+    except RuntimeError as e:
+        sys.exit('cannot list the device\'s apps: %s' % e)
+    if a.op == 'add':
+        match = [x for x in found if x['package'] == a.package]
+        if not match and not a.title:
+            sys.exit('%s is not on the device' % a.package)
+        name = apps.add(a.package, a.title or match[0]['title'], audio=not a.no_audio,
+                        notify=not a.no_notify, keep_app=a.keep, restart=not a.keep)
+        print('Profile "%s" for %s.' % (name, a.package))
+        return
+    have = {p['app']: n for n, p in apps.load().items()}
+    for x in found:
+        print('%s %-32s %-40s %s' % ('+' if x['package'] in have else ' ', x['title'], x['package'],
+                                     'system' if x['system'] else ''))
+
+
 def list_keys():
     for kid, (_, scopes) in sorted(keys.load().items()):
         print('%-20s %s' % (kid, ', '.join(sorted(scopes))))
@@ -157,6 +197,8 @@ def main(argv=None):
         print(security.fingerprint())
     elif cmd == 'keys':
         cmd_keys(rest)
+    elif cmd == 'apps':
+        cmd_apps(rest)
     elif cmd == 'fetch-deps':
         from . import deps
         try:

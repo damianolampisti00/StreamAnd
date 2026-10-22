@@ -65,15 +65,21 @@ class Notifier:
         self.channels = set()
         self.lock = threading.Lock()
 
+    def set_profiles(self, profiles):
+        """profiles.json changed: watch the apps it says now"""
+        with self.lock:
+            self.watch = {p['app']: (name, p) for name, p in profiles.items() if p.get('notify')}
+
     def start(self):
+        threading.Thread(target=self.run, daemon=True).start()
         if self.watch:
-            threading.Thread(target=self.run, daemon=True).start()
             log('notifications watched for', ', '.join(n for n, _ in self.watch.values()))
 
     def run(self):
         while True:
             try:
-                self.poll()
+                if self.watch:
+                    self.poll()
             except Exception as e:  # never let this thread die
                 log('notifications:', type(e).__name__, e)
             time.sleep(POLL)

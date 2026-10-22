@@ -81,13 +81,14 @@ def checks():
     try:
         with open(config.PROFILES) as f:
             profiles = json.load(f)
-        yield OK, '%d profiles in %s' % (len(profiles), config.PROFILES), ''
+        yield (OK if profiles else WARN, '%d apps in %s' % (len(profiles), config.PROFILES),
+               '' if profiles else 'add them from the phone (swipe down, "Add an app") or: streamand apps add <package>')
         if serial:
             for pname, p in profiles.items():
                 if 'package:' not in run(adb, '-s', serial, 'shell', 'pm', 'path', p.get('app', '?')).stdout:
                     yield WARN, 'profile %s: %s is not installed on the device' % (pname, p.get('app')), ''
     except FileNotFoundError:
-        yield BAD, 'no %s' % config.PROFILES, 'copy profiles.example.json there and put your apps in it'
+        yield WARN, 'no apps yet', 'add them from the phone (swipe down, "Add an app") or: streamand apps add <package>'
     except (OSError, ValueError, AttributeError) as e:
         yield BAD, '%s: %s' % (config.PROFILES, e), 'fix the JSON'
 

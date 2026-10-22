@@ -45,7 +45,7 @@ import time
 import av
 from PIL import Image, ImageChops, ImageStat
 
-from . import notify, proto
+from . import apps, notify, proto
 from .config import ANDROID_SOCK, DEPS, DEVICE_STATE, PROFILES, VOLUME_STATE, log, text
 
 # scrcpy-server must be exactly this version: its protocol is internal and
@@ -550,6 +550,7 @@ class Stream:
         self.dead = threading.Event()
         self.idle_since = time.monotonic()  # no phone attached since (None: attached)
         self.on_quit = None
+        self.on_command = None   # LIST_APPS / ADD_APP / REMOVE_APP from the phone
         self.st = [0, 0.0, 0, time.monotonic(), 0.0]  # frames, encode s, bytes, since, area
         self.caps = 0            # CAPS of the attached phone
         self.remote = False      # it came through the tunnel (the bridge on this host)
@@ -980,6 +981,9 @@ class Stream:
                         if self.on_quit:
                             self.on_quit()
                         raise EOFError
+                    elif typ in (proto.LIST_APPS, proto.ADD_APP, proto.REMOVE_APP):
+                        if self.on_command:  # listing the device's apps takes seconds
+                            threading.Thread(target=self.on_command, args=(c, typ, body), daemon=True).start()
                     elif typ == 16 and body:  # NAV
                         if body[0] == NAV_BACK:
                             self.dev.key(4)
@@ -1008,7 +1012,64 @@ class Service:
         self.a, self.profiles, self.default = a, profiles, default
         self.lock = threading.Lock()
         self.dev = self.stream = self.audio = None
-        self.prof = None  # profile of the running session
+        self.prof = self.prof_p = None  # profile of the running session (name, settings)
+        self.mtime = self.profiles_mtime()
+        self.notifier = None
+
+    def profiles_mtime(self):
+        try:
+            return os.path.getmtime(self.a.apps)
+        except OSError:
+            return None
+
+    def reload_if_changed(self):
+        """profiles.json changed (an app added from a phone, `streamand apps`): reload it"""
+        mt = self.profiles_mtime()
+        if self.a.app or mt == self.mtime:
+            return
+        try:
+            profiles, default = load_profiles(self.a)
+        except (SystemExit, ValueError, OSError) as e:
+            log('profiles not reloaded:', e)
+            return
+        self.mtime, self.profiles, self.default = mt, profiles, default
+        if self.notifier:
+            self.notifier.set_profiles(profiles)
+        log('profiles:', ', '.join(profiles) or 'none', '| default', default)
+
+    def apps_message(self, current, manage, added=None):
+        return json.dumps({'current': current or '', 'default': self.default or '', 'manage': manage,
+                           'added': added or '',
+                           'apps': [{'name': n, 'title': q['title']} for n, q in self.profiles.items()]},
+                          ensure_ascii=False).encode()
+
+    def command(self, typ, body, manage, current, send):
+        """LIST_APPS / ADD_APP / REMOVE_APP from a phone; send(type, payload) answers"""
+        if not manage:
+            log('apps: this phone may not change the list (a key for some profiles only)')
+            return
+        try:
+            if typ == proto.LIST_APPS:
+                have = {p['app'] for p in self.profiles.values()}
+                found = [dict(x, added=x['package'] in have) for x in apps.installed(adb_any)]
+                send(proto.INSTALLED, json.dumps({'apps': found}, ensure_ascii=False).encode())
+                log('apps: %d on the device sent' % len(found))
+                return
+            arg = body.decode('utf-8', 'replace').strip()
+            added = None
+            if typ == proto.ADD_APP:
+                title = next((x['title'] for x in apps.installed(adb_any) if x['package'] == arg), '')
+                if not title:
+                    raise RuntimeError('%s is not on the device' % arg)
+                added = apps.add(arg, title)
+            elif apps.remove(arg):
+                with self.lock:
+                    if self.prof == arg:
+                        self._stop()
+            self.reload_if_changed()
+            send(proto.APPS, self.apps_message(current, manage, added))
+        except Exception as e:
+            log('apps:', type(e).__name__, e)
 
     def running(self):
         return self.stream is not None and not self.stream.dead.is_set()
@@ -1020,6 +1081,7 @@ class Service:
             self._stop()  # another app's session, or a dead one
             pick_device(self.a.serial)
             a, p = self.a, self.profiles[name]
+            self.prof_p = p
             dev = Device(a.size, p['dpi'], a.fps, a.bitrate, p['font_scale'], not a.no_immersive)
             stream = Stream(dev, p['app'], p['title'], a.quality, p['audio'])
             audio = None
@@ -1062,28 +1124,26 @@ class Service:
             self.audio.stop()
         if self.dev:
             self.dev.stop()
-            p = self.profiles[self.prof]
-            if not p['keep_app']:
+            p = self.prof_p or {}  # (it may have been removed from the profiles meanwhile)
+            if p and not p['keep_app']:
                 # nobody is watching any more: don't leave e.g. a bank app
                 # unlocked on the device; the next session asks for its PIN
                 adb('shell', 'am', 'force-stop', p['app'])
             log('session stopped')
-        self.dev = self.stream = self.audio = self.prof = None
+        self.dev = self.stream = self.audio = self.prof = self.prof_p = None
 
     def stop(self):
         with self.lock:
             self._stop()
 
-    def phone(self, c, early=b'', name=None, remote=None):
+    def phone(self, c, early=b'', name=None, remote=None, manage=False):
         # the app's first message after ROUTE: QUIT when it was closed (then
         # the device session ends now), else INPUT at once (no real delay)
+        self.reload_if_changed()
         name = name or self.default
-        p = self.profiles.get(name)
+        p = self.profiles.get(name) if name else None
         if not p:
-            log('unknown profile %r' % name)
-            proto.notice(c, 'Android', text('no_profile', name))
-            proto.close_gently(c, 5)
-            return
+            return self.lobby(c, early, name, manage)
         if not early:
             c.settimeout(0.3)
             try:
@@ -1108,17 +1168,56 @@ class Service:
             proto.close_gently(c, 5)  # long enough to read it; the phone retries after
             return
         stream.on_quit = lambda: threading.Thread(target=self.stop, daemon=True).start()
+        stream.on_command = lambda c2, typ, body: self.command(
+            typ, body, manage, name, lambda t, pl: stream.send_to(c2, t, pl))
         stream.attach(c, early, remote)
         # the profiles, so the phone can offer them (older clients ignore it)
-        stream.send_to(c, proto.APPS, json.dumps({
-            'current': name, 'default': self.default,
-            'apps': [{'name': n, 'title': q['title']} for n, q in self.profiles.items()]},
-            ensure_ascii=False).encode())
+        stream.send_to(c, proto.APPS, self.apps_message(name, manage))
+
+    def lobby(self, c, early, name, manage):
+        """no app to show (none yet, or this one is gone): a message and the
+        list, and the phone's commands, until it switches app or goes away.
+        The phone keeps the connection (keepalives), so it does not retry
+        every few seconds."""
+        log('no apps yet' if not self.profiles else 'unknown profile %r' % name)
+        lock = threading.Lock()
+
+        def send(typ, payload):
+            with lock:
+                c.sendall(proto.pack(typ, payload))
+        try:
+            c.setblocking(True)
+            with lock:
+                c.sendall(proto.notice_bytes('StreamAnd', text('no_profile', name) if self.profiles and name
+                                             else text('no_apps')))
+            send(proto.APPS, self.apps_message('', manage))
+            c.settimeout(PHONE_SILENCE)
+            buf = early
+            while True:
+                while len(buf) >= 5:
+                    ln, typ = struct.unpack('<IB', buf[:5])
+                    if ln < 1 or ln > 4096:
+                        raise EOFError
+                    if len(buf) < 4 + ln:
+                        break
+                    body, buf = buf[5:4 + ln], buf[4 + ln:]
+                    if typ in (proto.LIST_APPS, proto.ADD_APP, proto.REMOVE_APP):
+                        threading.Thread(target=self.command, args=(typ, body, manage, '', send), daemon=True).start()
+                    elif typ == QUIT:
+                        raise EOFError
+                d = c.recv(4096)
+                if not d:
+                    break
+                buf += d
+        except (OSError, EOFError):
+            pass
+        c.close()
 
     def idle_loop(self):
         retry_at = 0
         while True:
             time.sleep(5)
+            self.reload_if_changed()
             # a session that is starting holds the lock for up to ~30 s:
             # skip this round instead of waiting behind it
             if not self.lock.acquire(blocking=False):
@@ -1303,20 +1402,21 @@ def load_profiles(a):
     """profiles.json ({name: {app, title, dpi, ...}}), or one profile from the command line"""
     base = {'app': a.app, 'title': a.title, 'dpi': a.dpi, 'font_scale': a.font_scale,
             'restart': not a.no_restart, 'keep_app': a.keep_app, 'audio': False, 'notify': False}
-    if a.app or not os.path.exists(a.apps):
-        if not a.app:
-            raise SystemExit('no profiles: create %s (see profiles.example.json) or pass --app' % a.apps)
+    if a.app:
         return {'default': base}, 'default'
+    if not os.path.exists(a.apps):
+        return {}, None  # none yet: phones add them (swipe down, "Add an app")
     with open(a.apps) as f:
-        apps = json.load(f)
+        found = json.load(f)
     profiles = {}
-    for name, p in apps.items():
+    for name, p in found.items():
         unknown = set(p) - set(PROFILE_KEYS)
         if unknown:
             raise SystemExit('%s: unknown keys %s in %r' % (a.apps, sorted(unknown), name))
         profiles[name] = dict(base, title=name)
         profiles[name].update(p)
-    return profiles, a.default or next(iter(profiles))
+    default = a.default if a.default in profiles else next(iter(profiles), None)
+    return profiles, default
 
 
 def serve_control(svc, path):
@@ -1353,16 +1453,16 @@ def serve_control(svc, path):
             svc.notifier.attach(c, msg[3 + msg[2]:])
             continue
         if fds and msg[:1] in (b'\x01', b'\x02', b'\x03'):
-            name, remote, early = None, None, msg[1:]
+            name, remote, manage, early = None, None, False, msg[1:]
             if msg[:1] == b'\x02':
                 n = msg[1]
                 name, early = msg[2:2 + n].decode('utf-8', 'replace'), msg[2 + n:]
             elif msg[:1] == b'\x03':
-                remote, n = bool(msg[1] & 1), msg[2]
+                remote, manage, n = bool(msg[1] & 1), bool(msg[1] & 4), msg[2]
                 name, early = msg[3:3 + n].decode('utf-8', 'replace'), msg[3 + n:]
             c = socket.socket(fileno=fds[0])
             c.setblocking(True)
-            threading.Thread(target=svc.phone, args=(c, early, name or None, remote), daemon=True).start()
+            threading.Thread(target=svc.phone, args=(c, early, name or None, remote, manage), daemon=True).start()
         else:
             for fd in fds:
                 os.close(fd)
