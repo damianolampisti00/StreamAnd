@@ -16,6 +16,9 @@
   streamand cert                the server certificate's fingerprint
   streamand keys add <id> [--profile <name>]... [--default]
                                 a key made by hand (for clients without pairing)
+  streamand fetch-deps          download scrcpy-server and sndcpy (checked by SHA-256)
+  streamand doctor              check the installation and say what to fix
+  streamand diag                a bundle of logs and settings (no secrets) for a bug report
   streamand paths               where configuration and data live
 """
 import argparse
@@ -154,6 +157,18 @@ def main(argv=None):
         print(security.fingerprint())
     elif cmd == 'keys':
         cmd_keys(rest)
+    elif cmd == 'fetch-deps':
+        from . import deps
+        try:
+            print('\n'.join(deps.fetch()))
+        except (OSError, RuntimeError) as e:
+            sys.exit('download failed: %s' % e)
+    elif cmd == 'doctor':
+        from . import doctor
+        sys.exit(doctor.doctor())
+    elif cmd == 'diag':
+        from . import doctor
+        doctor.diag(rest[0] if rest else None)
     elif cmd == 'paths':
         for name in ('CONFIG', 'DATA', 'RUNTIME', 'PROFILES', 'KEYS_FILE', 'DEPS'):
             print('%-10s %s' % (name.lower(), getattr(config, name)))

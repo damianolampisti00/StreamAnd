@@ -33,19 +33,23 @@ BlackBerry 10 phone ── Wi-Fi / tunnel ──> Linux server ── USB (adb) 
 
 ## Server setup
 
+Install `adb` from your distribution (Arch: `android-tools android-udev`,
+Debian/Ubuntu/Raspberry Pi OS: `adb`). Plug in the Android device, accept the
+USB debugging prompt with "Always allow", then:
+
 ```sh
 git clone https://github.com/damianolampisti00/StreamAnd.git
 cd StreamAnd
-python3 -m venv ~/.local/share/streamand/venv
-~/.local/share/streamand/venv/bin/pip install ./server
-sh server/scripts/fetch-deps.sh           # scrcpy-server 4.1 + sndcpy, checked by SHA-256
+sh install.sh                # --port N, --lang it, --bridge; --uninstall [--purge]
 ```
 
-`adb` from your distribution (Arch: `android-tools`, Debian/Ubuntu: `adb`).
-Plug in the Android device, accept the USB debugging prompt with "Always
-allow", and check that `adb devices` lists it as `device`. With more than
-one device attached, add `--serial <id>` to `streamand android` in the
-unit.
+No root needed: it makes a Python environment in
+`~/.local/share/streamand`, downloads scrcpy-server and sndcpy (checked by
+SHA-256), writes the settings in `~/.config/streamand` (`env`:
+port, language, adb, extra options such as `--serial <id>` with several
+devices) and starts the systemd user services. `streamand doctor` checks
+everything and says what to fix; `streamand diag` packs logs and settings,
+without secrets, for a bug report.
 
 Describe the apps you want in `~/.config/streamand/profiles.json` (start
 from `server/profiles.example.json`):
@@ -68,16 +72,7 @@ from `server/profiles.example.json`):
 | `audio` | stream its sound (mutes the device's own speaker during the session) |
 | `notify` | send its notifications to the phone's Hub |
 
-Start the services (systemd user units):
-
-```sh
-cp server/systemd/*.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now streamand-hub streamand-android
-loginctl enable-linger "$USER"            # keep them running when you log out
-```
-
-Allow TCP port 3970 from your home network in your firewall. The first
+then `systemctl --user restart streamand-android`. Allow TCP port 3970 from your home network in your firewall. The first
 profile is the default one. Other commands:
 
 | command | |
@@ -120,7 +115,7 @@ is away comes when it is back.
 
 ## Away from home (optional)
 
-`streamand bridge` (unit `streamand-bridge`) listens on 127.0.0.1:3971 and
+`streamand bridge` (unit `streamand-bridge`, `install.sh --bridge`) listens on 127.0.0.1:3971 and
 accepts WebSocket connections with a bearer token (created in
 `~/.local/share/streamand/remote_token`). Publish it through a tunnel that
 gives you HTTPS, for example Tailscale Funnel or a Cloudflare Tunnel with
@@ -158,7 +153,7 @@ private text on the lock screen (BlackBerry's notification settings decide);
 2. ~~Pairing, TLS with a pinned certificate, revocable per-phone keys,
    notifications in the Hub.~~
 3. Other BB10 screens and touch-only typing (virtual keyboard).
-4. Installer script and packages (AUR, Debian, Raspberry Pi OS).
+4. ~~Installer script~~; packages (AUR, Debian).
 
 ## License
 

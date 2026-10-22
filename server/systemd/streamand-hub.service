@@ -1,11 +1,13 @@
 [Unit]
-Description=StreamAnd hub (phones connect here, TCP 3970)
+Description=StreamAnd hub (phones connect here)
 After=network-online.target
 
 [Service]
-ExecStart=%h/.local/share/streamand/venv/bin/streamand hub
+# STREAMAND_PORT, STREAMAND_LANG, STREAMAND_ADB...: see streamand.env.example
+EnvironmentFile=-%h/.config/streamand/env
+ExecStart=%h/.local/share/streamand/venv/bin/streamand hub $STREAMAND_HUB_ARGS
 Restart=on-failure
-RestartSec=3
+RestartSec=5
 
 [Install]
 WantedBy=default.target

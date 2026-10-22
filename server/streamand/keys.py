@@ -2,22 +2,19 @@
 """The hub's keys: one line per phone app in hub_keys (mode 0600),
 "<id> <secret> <scope>[,<scope>...]". Scopes: "route:<name>" lets the app
 send ROUTE <name> ("route:android" for the default profile,
-"route:android:<profile>" for one profile). The file is read again at every
-AUTH, so edits need no restart."""
+"route:android:<profile>" for one profile, "route:android:*" for all,
+"route:notify" for notifications). Keys come from pairing (streamand pair)
+or `streamand keys add`. The file is read again at every AUTH, so edits need
+no restart."""
 import os
 import secrets
 
-from .config import KEYS_FILE, log, private_file
-
-DEFAULT_KEYS = (('android', 'route:android'),)
-
+from .config import KEYS_FILE, private_file
 
 def load():
-    """{id: (secret bytes, set of scopes)}; creates the default key when the file is missing"""
+    """{id: (secret bytes, set of scopes)}"""
     if not os.path.exists(KEYS_FILE):
-        private_file(KEYS_FILE, ''.join('%s %s %s\n' % (kid, secrets.token_urlsafe(32), scope)
-                                        for kid, scope in DEFAULT_KEYS))
-        log('new keys written to', KEYS_FILE)
+        return {}
     keys = {}
     with open(KEYS_FILE) as f:
         for line in f:

@@ -3,9 +3,11 @@ Description=StreamAnd bridge (WebSocket for a tunnel, 127.0.0.1:3971)
 After=streamand-hub.service
 
 [Service]
-ExecStart=%h/.local/share/streamand/venv/bin/streamand bridge
+# STREAMAND_PORT, STREAMAND_LANG, STREAMAND_ADB...: see streamand.env.example
+EnvironmentFile=-%h/.config/streamand/env
+ExecStart=%h/.local/share/streamand/venv/bin/streamand bridge $STREAMAND_BRIDGE_ARGS
 Restart=on-failure
-RestartSec=3
+RestartSec=5
 
 [Install]
 WantedBy=default.target

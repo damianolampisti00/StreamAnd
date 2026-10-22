@@ -49,7 +49,7 @@ from . import notify, proto
 from .config import ANDROID_SOCK, DEPS, DEVICE_STATE, PROFILES, VOLUME_STATE, log, text
 
 # scrcpy-server must be exactly this version: its protocol is internal and
-# changes between releases (scripts/fetch-deps.sh pins it by SHA-256)
+# changes between releases (deps.py pins it by SHA-256)
 SCRCPY_VERSION = '4.1'
 ADB = os.environ.get('STREAMAND_ADB') or shutil.which('adb') or 'adb'
 SCRCPY_SERVER = os.environ.get('STREAMAND_SCRCPY_SERVER') or os.path.join(DEPS, 'scrcpy-server-v' + SCRCPY_VERSION)

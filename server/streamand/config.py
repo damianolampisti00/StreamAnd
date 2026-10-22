@@ -5,15 +5,27 @@ Directories (XDG, each overridable from the environment):
   STREAMAND_DATA    secrets and state     ~/.local/share/streamand
   STREAMAND_CONFIG  profiles and routes   ~/.config/streamand
   XDG_RUNTIME_DIR   hand-over sockets     /run/user/<uid>
+
+Settings (port, language, adb...) come from the environment, and from
+CONFIG/env for what the environment does not set: the services get that
+file from systemd, the commands (streamand pair, doctor...) read it here.
 """
 import os
 import time
 
 HOME = os.path.expanduser('~')
-DATA = os.environ.get('STREAMAND_DATA') or os.path.join(
-    os.environ.get('XDG_DATA_HOME') or os.path.join(HOME, '.local', 'share'), 'streamand')
 CONFIG = os.environ.get('STREAMAND_CONFIG') or os.path.join(
     os.environ.get('XDG_CONFIG_HOME') or os.path.join(HOME, '.config'), 'streamand')
+try:
+    with open(os.path.join(CONFIG, 'env')) as _f:
+        for _line in _f:
+            _k, _sep, _v = _line.strip().partition('=')
+            if _sep and _k.startswith('STREAMAND_') and not _k.startswith('#'):
+                os.environ.setdefault(_k, _v)
+except OSError:
+    pass
+DATA = os.environ.get('STREAMAND_DATA') or os.path.join(
+    os.environ.get('XDG_DATA_HOME') or os.path.join(HOME, '.local', 'share'), 'streamand')
 RUNTIME = os.environ.get('XDG_RUNTIME_DIR') or '/tmp'
 
 KEYS_FILE = os.path.join(DATA, 'hub_keys')          # one line per phone app
