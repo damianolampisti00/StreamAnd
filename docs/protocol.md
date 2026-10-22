@@ -87,6 +87,7 @@ session and connection (`streamand stop-all`, `streamand revoke`).
 | 28 | PAIRED | see above |
 | 29 | NOTIFY | `u32 seq` · JSON, see below |
 | 32 | PONG | none |
+| 33 | APPS | JSON `{"current", "default", "apps": [{"name", "title"}...]}`: the profiles, sent after HELLO; the phone switches with ROUTE `android:<name>` |
 
 ### FRAME screens
 

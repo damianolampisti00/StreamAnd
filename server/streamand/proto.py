@@ -22,6 +22,8 @@ AUTH2, CHALLENGE, PROOF = 24, 25, 26   # client -> hub, hub -> client, client ->
 PAIR, PAIRED = 27, 28                  # client -> hub, hub -> client
 # the notification channel (ROUTE "notify")
 NOTIFY, NOTIFY_ACK, PING, PONG = 29, 30, 31, 32
+# server -> client, after HELLO: the app profiles the phone can switch to
+APPS = 33
 # 12-14 (SCREEN, SPEED, RESUME) are reserved: used by other clients of the
 # same protocol, never by the Android client
 

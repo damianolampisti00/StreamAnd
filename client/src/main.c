@@ -19,7 +19,8 @@
  *
  * Keys: the keyboard types into the app (symbols as the phone produces them,
  * Alt included); Alt+Backspace = Android BACK, Alt+Space = bring the app back
- * to the front. Touch works on the whole picture.
+ * to the front, Alt+A (or a swipe down from the top) = the list of apps on
+ * the server, to switch to another one. Touch works on the whole picture.
  *
  * Settings: data/streamand.conf, written by pairing (net.h). The first
  * start, or a key the server refuses, opens the pairing dialog: the server's
@@ -68,6 +69,12 @@
 /* ---------------------------------------------------------------- shared */
 
 static char g_route[80] = "android";  /* ROUTE: "android" or "android:<profile>" */
+
+/* the server's app profiles (APPS, after HELLO), for the app list */
+#define MAX_APPS 16
+static pthread_mutex_t g_apps_m = PTHREAD_MUTEX_INITIALIZER;
+static char g_app_name[MAX_APPS][64], g_app_title[MAX_APPS][80], g_app_current[64];
+static int g_apps_n;
 static volatile int g_paired;         /* settings complete: connect */
 static volatile int g_refused;        /* the server refused our key: pair again */
 static volatile int g_active = 1;     /* app in foreground: stay connected */
@@ -216,6 +223,35 @@ static void send_clipboard(void)
     free(data);
 }
 
+/* APPS: {"current", "default", "apps": [{"name", "title"}...]} */
+static void parse_apps(const char *json)
+{
+    const char *p = strstr(json, "\"apps\"");
+    char obj[400];
+    int n = 0;
+    pthread_mutex_lock(&g_apps_m);
+    if (json_str(json, "current", g_app_current, sizeof g_app_current))
+        g_app_current[0] = 0;
+    while (p && n < MAX_APPS && (p = strchr(p, '{'))) {
+        const char *end = strchr(p, '}');
+        size_t len;
+        if (!end)
+            break;
+        len = (size_t)(end - p + 1) < sizeof obj ? (size_t)(end - p + 1) : sizeof obj - 1;
+        memcpy(obj, p, len);
+        obj[len] = 0;
+        if (!json_str(obj, "name", g_app_name[n], sizeof g_app_name[n])) {
+            if (json_str(obj, "title", g_app_title[n], sizeof g_app_title[n]) || !g_app_title[n][0])
+                snprintf(g_app_title[n], sizeof g_app_title[n], "%s", g_app_name[n]);
+            n++;
+        }
+        p = end + 1;
+    }
+    g_apps_n = n;
+    pthread_mutex_unlock(&g_apps_m);
+    logmsg("%d apps on the server, current %s\n", n, g_app_current);
+}
+
 static void *net_thread(void *arg)
 {
     unsigned char *body = NULL;
@@ -255,6 +291,9 @@ static void *net_thread(void *arg)
                 break;
             len = blen + 1; /* as on the wire: the type byte too */
             switch (type) {
+            case MSG_APPS: /* the server's profiles */
+                parse_apps((const char *)body);
+                break;
             case 1: /* HELLO, optionally followed by the app's title */
                 if (len - 1 >= 8) {
                     size_t tl = len - 1 - 8 < sizeof g_title - 1 ? len - 1 - 8 : sizeof g_title - 1;
@@ -1028,6 +1067,8 @@ static void touch_at(int x, int y, int down)
     g_ty = y;
 }
 
+static void show_app_menu(void);
+
 /* KEY (sym as the phone produced it) and NAV to the Android app */
 static void android_key(int flags, int cap, int sym, int mods)
 {
@@ -1035,6 +1076,11 @@ static void android_key(int flags, int cap, int sym, int mods)
     if (!(flags & KEY_DOWN))
         return;
     if (mods & KEYMOD_ALT) {
+        if (cap < 0x100 && (cap | 0x20) == 'a') { /* Alt+A: the list of apps */
+            if (!(flags & KEY_REPEAT))
+                show_app_menu();
+            return;
+        }
         if (cap == KEYCODE_RETURN || cap == KEYCODE_BACKSPACE || cap == KEYCODE_SPACE || (cap & 0xff) == ' ') {
             if ((flags & KEY_REPEAT) || cap == KEYCODE_RETURN)
                 return;
@@ -1143,6 +1189,9 @@ static void reconnect(void)
 static void handle_navigator_event(bps_event_t *ev)
 {
     switch (bps_event_get_code(ev)) {
+    case NAVIGATOR_SWIPE_DOWN: /* the usual BB10 gesture for an app's menu */
+        show_app_menu();
+        break;
     case NAVIGATOR_INVOKE_TARGET: { /* a tap on a notification: its profile */
         const navigator_invoke_invocation_t *inv = navigator_invoke_event_get_invocation(ev);
         const char *data = inv ? navigator_invoke_invocation_get_data(inv) : NULL;
@@ -1269,12 +1318,75 @@ static void start_service(void)
     navigator_invoke_invocation_destroy(inv);
 }
 
+/* the list of apps: the server's profiles, the current one selected */
+static int g_menu_open;
+
+static void show_app_menu(void)
+{
+    const char *items[MAX_APPS];
+    int i, n, sel = 0;
+    if (g_dialog || !g_paired)
+        return;
+    pthread_mutex_lock(&g_apps_m);
+    n = g_apps_n;
+    for (i = 0; i < n; i++) {
+        items[i] = g_app_title[i];
+        if (!strcmp(g_app_name[i], g_app_current))
+            sel = i;
+    }
+    pthread_mutex_unlock(&g_apps_m);
+    if (n < 1)
+        return; /* not connected yet: the server has not told us */
+    dialog_create_popuplist(&g_dialog);
+    dialog_set_title_text(g_dialog, "Apps");
+    dialog_set_popuplist_items(g_dialog, items, n);
+    dialog_set_popuplist_selected_indices(g_dialog, &sel, 1);
+    dialog_set_popuplist_cancel_on_selection(g_dialog, true);
+    dialog_add_button(g_dialog, "Cancel", true, "cancel", true);
+    dialog_set_group_id(g_dialog, g_group);
+    g_menu_open = 1;
+    if (dialog_show(g_dialog) != BPS_SUCCESS)
+        logmsg("dialog: %s\n", strerror(errno));
+}
+
+/* switch to profile i of the list (and remember it for the next start) */
+static void choose_app(int i)
+{
+    char name[64];
+    pthread_mutex_lock(&g_apps_m);
+    if (i < 0 || i >= g_apps_n) {
+        pthread_mutex_unlock(&g_apps_m);
+        return;
+    }
+    snprintf(name, sizeof name, "%s", g_app_name[i]);
+    pthread_mutex_unlock(&g_apps_m);
+    snprintf(g_conf.profile, sizeof g_conf.profile, "%s", name);
+    write_config();
+    if (strcmp(g_route + (strncmp(g_route, "android:", 8) ? 0 : 8), name)) {
+        snprintf(g_route, sizeof g_route, "android:%s", name);
+        logmsg("app chosen: %s\n", name);
+        reconnect();
+    }
+}
+
 static void handle_dialog_event(bps_event_t *ev)
 {
     const char *ctx;
     if (bps_event_get_code(ev) != DIALOG_RESPONSE || dialog_event_get_dialog_instance(ev) != g_dialog)
         return;
     ctx = dialog_event_get_selected_context(ev);
+    if (g_menu_open) {
+        int *idx = NULL, n = 0;
+        g_menu_open = 0;
+        if (!(ctx && !strcmp(ctx, "cancel")) &&
+            dialog_event_get_popuplist_selected_indices(ev, &idx, &n) == BPS_SUCCESS && n > 0)
+            choose_app(idx[0]);
+        if (idx)
+            bps_free(idx);
+        dialog_destroy(g_dialog);
+        g_dialog = 0;
+        return;
+    }
     if (ctx && !strcmp(ctx, "pair")) {
         const char *in = dialog_event_get_prompt_input_field(ev);
         pthread_t t;

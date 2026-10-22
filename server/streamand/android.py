@@ -1109,6 +1109,11 @@ class Service:
             return
         stream.on_quit = lambda: threading.Thread(target=self.stop, daemon=True).start()
         stream.attach(c, early, remote)
+        # the profiles, so the phone can offer them (older clients ignore it)
+        stream.send_to(c, proto.APPS, json.dumps({
+            'current': name, 'default': self.default,
+            'apps': [{'name': n, 'title': q['title']} for n, q in self.profiles.items()]},
+            ensure_ascii=False).encode())
 
     def idle_loop(self):
         retry_at = 0
