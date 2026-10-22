@@ -2,6 +2,14 @@
 
 ## 0.2.0 (unreleased)
 
+Installation (phase 4):
+
+- `install.sh`: no root needed; venv, pinned Android-side programs,
+  settings in `~/.config/streamand` (`env`: port, language, adb, options),
+  systemd user services, lingering; `--uninstall [--purge]`.
+- `streamand fetch-deps`, `streamand doctor` (what is wrong and how to fix
+  it), `streamand diag` (logs and settings without secrets, for bug reports).
+
 Security and notifications (phase 2):
 
 - The hub speaks TLS on 3970 (self-signed ECDSA P-256 certificate, made on
