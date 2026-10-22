@@ -20,7 +20,7 @@ import time
 
 from aiohttp import WSMsgType, web
 
-from .config import BRIDGE_PORT, HUB_PORT, REMOTE_TOKEN, log, private_file
+from .config import BRIDGE_PORT, LOCAL_PORT, REMOTE_TOKEN, log, private_file
 
 
 def load_token():
@@ -101,7 +101,7 @@ def make_app(token, hub_port):
     return app
 
 
-def main(port=BRIDGE_PORT, hub_port=HUB_PORT):
+def main(port=BRIDGE_PORT, hub_port=LOCAL_PORT):
     app = make_app(load_token().encode(), hub_port)
     log('streamand bridge on 127.0.0.1:%d -> hub %d' % (port, hub_port))
     web.run_app(app, host='127.0.0.1', port=port, print=None, access_log=None)

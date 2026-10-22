@@ -45,7 +45,7 @@ import time
 import av
 from PIL import Image, ImageChops, ImageStat
 
-from . import proto
+from . import notify, proto
 from .config import ANDROID_SOCK, DEPS, DEVICE_STATE, PROFILES, VOLUME_STATE, log, text
 
 # scrcpy-server must be exactly this version: its protocol is internal and
@@ -59,7 +59,7 @@ CREDITS = 4  # FRAMEs in flight without ACK
 PHONE_SILENCE = 10  # s without any message: the phone is gone (keepalive every 2 s)
 
 # per-profile keys and their defaults (the command line fills in the rest)
-PROFILE_KEYS = ('app', 'title', 'dpi', 'font_scale', 'restart', 'keep_app', 'audio')
+PROFILE_KEYS = ('app', 'title', 'dpi', 'font_scale', 'restart', 'keep_app', 'audio', 'notify')
 
 SNDCPY = 'com.rom1v.sndcpy'  # github.com/rom1v/sndcpy v1.1 (installed by the service when missing)
 SNDCPY_APK = os.environ.get('STREAMAND_SNDCPY_APK') or os.path.join(DEPS, 'sndcpy.apk')
@@ -162,6 +162,20 @@ def adb(*a, timeout=30):
     except OSError as e:
         log('adb:', e)
     return subprocess.CompletedProcess(cmd, -1, '', 'adb failed')
+
+
+def adb_any(*a, timeout=30):
+    """adb for background work (notifications): picks the device first if
+    no session did yet, and fails quietly while there is none"""
+    if SERIAL is None:
+        try:
+            pick_device(WANTED_SERIAL)
+        except RuntimeError:
+            return subprocess.CompletedProcess(a, -1, '', 'no device')
+    return adb(*a, timeout=timeout)
+
+
+WANTED_SERIAL = None  # --serial
 
 
 def pick_device(wanted=None):
@@ -1283,7 +1297,7 @@ def luma(f, raw=None):
 def load_profiles(a):
     """profiles.json ({name: {app, title, dpi, ...}}), or one profile from the command line"""
     base = {'app': a.app, 'title': a.title, 'dpi': a.dpi, 'font_scale': a.font_scale,
-            'restart': not a.no_restart, 'keep_app': a.keep_app, 'audio': False}
+            'restart': not a.no_restart, 'keep_app': a.keep_app, 'audio': False, 'notify': False}
     if a.app or not os.path.exists(a.apps):
         if not a.app:
             raise SystemExit('no profiles: create %s (see profiles.example.json) or pass --app' % a.apps)
@@ -1303,7 +1317,9 @@ def load_profiles(a):
 def serve_control(svc, path):
     """hand-overs from the hub, with the phone's fd: 1 + early bytes,
     2 + u8 n + profile name + early bytes, or 3 + u8 flags (bit 0: through
-    the bridge) + u8 n + profile name + early bytes"""
+    the bridge, bit 1: the notification channel) + u8 n + profile name +
+    early bytes. Without an fd, 0x10 + a command: "stop" ends every session
+    and connection (streamand stop-all)."""
     try:
         os.unlink(path)
     except FileNotFoundError:
@@ -1322,6 +1338,15 @@ def serve_control(svc, path):
             conn.close()
             continue
         conn.close()
+        if not fds and msg == b'\x10stop':
+            log('stop-all: ending every session and connection')
+            svc.stop()
+            svc.notifier.close_all()
+            continue
+        if fds and msg[:1] == b'\x03' and len(msg) >= 3 and msg[1] & 2:
+            c = socket.socket(fileno=fds[0])
+            svc.notifier.attach(c, msg[3 + msg[2]:])
+            continue
         if fds and msg[:1] in (b'\x01', b'\x02', b'\x03'):
             name, remote, early = None, None, msg[1:]
             if msg[:1] == b'\x02':
@@ -1373,8 +1398,11 @@ def main(argv=None):
     ap.add_argument('--keep-screen-on', action='store_true', help="leave the device's own panel on")
     a = ap.parse_args(argv)
 
+    global WANTED_SERIAL
+    WANTED_SERIAL = a.serial
     profiles, default = load_profiles(a)
     svc = Service(a, profiles, default)
+    svc.notifier = notify.Notifier(adb_any, profiles)
     done = threading.Event()
 
     def on_term(*_):
@@ -1391,6 +1419,7 @@ def main(argv=None):
         except (RuntimeError, AttributeError) as e:
             log('not now:', e)
     threading.Thread(target=svc.idle_loop, daemon=True).start()
+    svc.notifier.start()
     threading.Thread(target=serve_control, args=(svc, a.control), daemon=True).start()
     if a.listen:
         threading.Thread(target=serve_tcp, args=(svc, a.listen), daemon=True).start()
@@ -1404,5 +1433,6 @@ def main(argv=None):
         except FileNotFoundError:
             pass
         svc.stop()
+        svc.notifier.close_all()
         log('stopped')
 

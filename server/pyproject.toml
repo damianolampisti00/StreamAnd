@@ -12,6 +12,7 @@ dependencies = [
     "av>=12",        # H.264 decoding and Opus encoding (FFmpeg)
     "Pillow>=10",
     "aiohttp>=3.9",  # only for the bridge
+    "cryptography>=41",  # the server's TLS certificate
 ]
 
 [project.optional-dependencies]

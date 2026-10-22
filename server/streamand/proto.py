@@ -17,6 +17,11 @@ AUDIO_OPUS = 23
 # client -> server
 INPUT, ACK = 10, 11
 KEY, NAV, ROUTE, QUIT, CLIPBOARD, AUTH, CAPS, REFRESH = 15, 16, 17, 18, 19, 20, 21, 22
+# version 2 (TLS port): challenge authentication and pairing
+AUTH2, CHALLENGE, PROOF = 24, 25, 26   # client -> hub, hub -> client, client -> hub
+PAIR, PAIRED = 27, 28                  # client -> hub, hub -> client
+# the notification channel (ROUTE "notify")
+NOTIFY, NOTIFY_ACK, PING, PONG = 29, 30, 31, 32
 # 12-14 (SCREEN, SPEED, RESUME) are reserved: used by other clients of the
 # same protocol, never by the Android client
 
@@ -31,6 +36,8 @@ CAP_OPUS = 16      # AUDIO_OPUS instead of PCM AUDIO
 NAV_BACK, NAV_HOME, NAV_APP = 1, 2, 3
 
 AUTH_MAGIC = b's3ds-auth1'  # protocol v1's name for it; kept for compatibility
+AUTH2_MAGIC = b'streamand-auth2'
+PAIR_MAGIC = b'streamand-pair1'
 
 
 def pack(typ, payload=b''):
@@ -75,7 +82,7 @@ def close_gently(c, secs):
     c.close()
 
 
-def notice(c, title, lines, size=720):
+def notice_bytes(title, lines, size=720):
     """HELLO and one frame with a message (no MODE: nothing to type)"""
     img = Image.new('RGB', (size, size), (18, 20, 27))
     d = ImageDraw.Draw(img)
@@ -87,7 +94,11 @@ def notice(c, title, lines, size=720):
         y += step
     out = io.BytesIO()
     img.save(out, 'JPEG', quality=85)
+    return hello(0, 3000, title) + pack(FRAME, struct.pack('<IBHH', 0, 2, size, size) + out.getvalue())
+
+
+def notice(c, title, lines, size=720):
     try:
-        c.sendall(hello(0, 3000, title) + pack(FRAME, struct.pack('<IBHH', 0, 2, size, size) + out.getvalue()))
+        c.sendall(notice_bytes(title, lines, size))
     except OSError:
         pass

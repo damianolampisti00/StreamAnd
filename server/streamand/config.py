@@ -17,6 +17,11 @@ CONFIG = os.environ.get('STREAMAND_CONFIG') or os.path.join(
 RUNTIME = os.environ.get('XDG_RUNTIME_DIR') or '/tmp'
 
 KEYS_FILE = os.path.join(DATA, 'hub_keys')          # one line per phone app
+SERVER_KEY = os.path.join(DATA, 'server.key')       # TLS key and self-signed certificate
+SERVER_CERT = os.path.join(DATA, 'server.crt')
+PAIRING = os.path.join(DATA, 'pairing.json')        # the open one-time pairing code
+AUDIT_LOG = os.path.join(DATA, 'audit.log')         # who connected, when, to what
+REMOTE_URL = os.path.join(DATA, 'remote_url')       # wss://... given to phones at pairing
 REMOTE_TOKEN = os.path.join(DATA, 'remote_token')   # the bridge's bearer token
 DEVICE_STATE = os.path.join(DATA, 'device_state.json')  # settings to restore
 VOLUME_STATE = os.path.join(DATA, 'volume_state')
@@ -25,8 +30,10 @@ PROFILES = os.path.join(CONFIG, 'profiles.json')
 ROUTES = os.path.join(CONFIG, 'routes.json')
 ANDROID_SOCK = os.path.join(RUNTIME, 'streamand-android.sock')
 
-HUB_PORT = int(os.environ.get('STREAMAND_PORT', '3970'))
-BRIDGE_PORT = int(os.environ.get('STREAMAND_BRIDGE_PORT', '3971'))
+HUB_PORT = int(os.environ.get('STREAMAND_PORT', '3970'))          # TLS, the phones
+BRIDGE_PORT = int(os.environ.get('STREAMAND_BRIDGE_PORT', '3971'))  # WebSocket, the tunnel
+LOCAL_PORT = int(os.environ.get('STREAMAND_LOCAL_PORT', '3973'))    # plain, 127.0.0.1: the bridge
+LEGACY_PORT = int(os.environ.get('STREAMAND_LEGACY_PORT', '0'))     # protocol v1 clients (0: off)
 LANG = os.environ.get('STREAMAND_LANG', 'en')[:2]
 
 TEXTS = {
@@ -38,6 +45,7 @@ TEXTS = {
         'starting': 'Starting {0}…',
         'no_device': ['The Android device does not answer.', 'Is it connected and switched on?'],
         'error': 'Error',
+        'paired': ['Paired as "{0}".'],
     },
     'it': {
         'denied': 'Accesso negato',
@@ -47,6 +55,7 @@ TEXTS = {
         'starting': 'Avvio di {0}…',
         'no_device': ['Il dispositivo Android non risponde.', 'È collegato e acceso?'],
         'error': 'Errore',
+        'paired': ['Associato come "{0}".'],
     },
 }
 
@@ -60,6 +69,13 @@ def text(key, *args):
 
 def log(*a):
     print(time.strftime('%H:%M:%S'), *a, flush=True)
+
+
+def audit(*a):
+    """one line per security event, kept apart from the debug log"""
+    os.makedirs(DATA, exist_ok=True)
+    with open(AUDIT_LOG, 'a') as f:
+        f.write(time.strftime('%Y-%m-%d %H:%M:%S ') + ' '.join(str(x) for x in a) + '\n')
 
 
 def private_file(path, content):

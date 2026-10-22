@@ -1,21 +1,71 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""streamand <command>: the server's services and its key management.
+"""streamand <command>: the server's services and its management.
 
-  streamand hub                 the entry point phones connect to (TCP 3970)
+  streamand hub                 the entry point phones connect to (TLS 3970)
   streamand bridge              WebSocket front door for a tunnel (127.0.0.1:3971)
   streamand android [options]   the Android device service (--help for options)
-  streamand keys list           key ids and what they may open
+
+  streamand pair [--profile <name>]...
+                                a one-time code to pair a phone (10 minutes); the
+                                phone may open every profile, or only those named
+  streamand devices             paired phones and other keys
+  streamand revoke <id>         remove a phone's key and end its connections
+  streamand stop-all            end every session and connection now
+  streamand remote <wss://...>  the tunnel address given to phones when pairing
+                                ("none" to clear)
+  streamand cert                the server certificate's fingerprint
   streamand keys add <id> [--profile <name>]... [--default]
-                                a new key (prints its secret once): it opens the
-                                default profile, or only the profiles named
-                                (--default adds the default profile back)
-  streamand keys remove <id>
+                                a key made by hand (for clients without pairing)
   streamand paths               where configuration and data live
 """
 import argparse
+import os
+import socket
 import sys
 
 from . import __version__, config, keys
+
+
+def stop_all():
+    """asks the Android service to end every session and connection"""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.connect(config.ANDROID_SOCK)
+        s.sendall(b'\x10stop')
+        return True
+    except OSError as e:
+        print('The Android service is not reachable (%s): nothing to stop.' % e)
+        return False
+    finally:
+        s.close()
+
+
+def lan_addresses():
+    """the server's own addresses, to tell the user what to type on the phone"""
+    found = set()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(('192.0.2.1', 9))  # no packet is sent: only picks the route
+            found.add(s.getsockname()[0])
+    except OSError:
+        pass
+    return sorted(found) or ['<this computer\'s address>']
+
+
+def cmd_pair(argv):
+    from . import security
+    ap = argparse.ArgumentParser(prog='streamand pair')
+    ap.add_argument('--profile', action='append', default=[], help='a profile the phone may open (repeatable)')
+    a = ap.parse_args(argv)
+    scopes = ['route:android:' + p for p in a.profile] or ['route:android', 'route:android:*']
+    scopes.append('route:notify')
+    security.ensure_cert()
+    code = security.new_pairing(scopes)
+    print('Pairing open for %d minutes.' % security.PAIRING_MINUTES)
+    print('On the phone, in StreamAnd:')
+    print('  server: %s' % ' or '.join(lan_addresses()))
+    print('  code:   %s' % code)
+    print('The phone shows this fingerprint after pairing: %s' % security.fingerprint())
 
 
 def cmd_keys(argv):
@@ -30,8 +80,7 @@ def cmd_keys(argv):
     p.add_argument('id')
     a = ap.parse_args(argv)
     if a.op == 'list':
-        for kid, (_, scopes) in sorted(keys.load().items()):
-            print('%-20s %s' % (kid, ', '.join(sorted(scopes))))
+        list_keys()
     elif a.op == 'add':
         scopes = ['route:android:' + p for p in a.profile]
         if a.default or not a.profile:
@@ -52,6 +101,11 @@ def cmd_keys(argv):
         print('Key "%s" removed.' % a.id)
 
 
+def list_keys():
+    for kid, (_, scopes) in sorted(keys.load().items()):
+        print('%-20s %s' % (kid, ', '.join(sorted(scopes))))
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if not argv or argv[0] in ('-h', '--help', 'help'):
@@ -69,6 +123,35 @@ def main(argv=None):
     elif cmd == 'android':
         from . import android
         android.main(rest)
+    elif cmd == 'pair':
+        cmd_pair(rest)
+    elif cmd == 'devices':
+        list_keys()
+    elif cmd == 'revoke':
+        if len(rest) != 1:
+            sys.exit('usage: streamand revoke <id>')
+        if not keys.remove(rest[0]):
+            sys.exit('no key "%s"' % rest[0])
+        config.audit('revoked', rest[0])
+        print('Key "%s" removed; ending open connections.' % rest[0])
+        stop_all()
+    elif cmd == 'stop-all':
+        if stop_all():
+            config.audit('stop-all')
+            print('Every session and connection ended.')
+    elif cmd == 'remote':
+        if len(rest) != 1 or not (rest[0] == 'none' or rest[0].startswith('wss://')):
+            sys.exit('usage: streamand remote wss://<host>/streamand | none')
+        if rest[0] == 'none':
+            if os.path.exists(config.REMOTE_URL):
+                os.unlink(config.REMOTE_URL)
+        else:
+            config.private_file(config.REMOTE_URL, rest[0] + '\n')
+        print('Phones paired from now on get: %s' % rest[0])
+    elif cmd == 'cert':
+        from . import security
+        security.ensure_cert()
+        print(security.fingerprint())
     elif cmd == 'keys':
         cmd_keys(rest)
     elif cmd == 'paths':
