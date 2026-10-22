@@ -1337,12 +1337,16 @@ static void show_app_menu(void)
     pthread_mutex_unlock(&g_apps_m);
     if (n < 1)
         return; /* not connected yet: the server has not told us */
+    /* a tap only selects, Open confirms: the finger of the swipe that
+     * opened the list lifts over its first row, and with "close on
+     * selection" that release picked it */
     dialog_create_popuplist(&g_dialog);
     dialog_set_title_text(g_dialog, "Apps");
     dialog_set_popuplist_items(g_dialog, items, n);
     dialog_set_popuplist_selected_indices(g_dialog, &sel, 1);
-    dialog_set_popuplist_cancel_on_selection(g_dialog, true);
+    dialog_set_popuplist_cancel_on_selection(g_dialog, false);
     dialog_add_button(g_dialog, "Cancel", true, "cancel", true);
+    dialog_add_button(g_dialog, "Open", true, "open", true);
     dialog_set_group_id(g_dialog, g_group);
     g_menu_open = 1;
     if (dialog_show(g_dialog) != BPS_SUCCESS)
@@ -1360,10 +1364,12 @@ static void choose_app(int i)
     }
     snprintf(name, sizeof name, "%s", g_app_name[i]);
     pthread_mutex_unlock(&g_apps_m);
-    snprintf(g_conf.profile, sizeof g_conf.profile, "%s", name);
-    write_config();
-    if (strcmp(g_route + (strncmp(g_route, "android:", 8) ? 0 : 8), name)) {
-        snprintf(g_route, sizeof g_route, "android:%s", name);
+    if (strcmp(g_conf.profile, name)) {
+        snprintf(g_conf.profile, sizeof g_conf.profile, "%s", name);
+        write_config();
+    }
+    snprintf(g_route, sizeof g_route, "android:%s", name);
+    if (strcmp(name, g_app_current)) { /* the one on screen: nothing to do */
         logmsg("app chosen: %s\n", name);
         reconnect();
     }
@@ -1378,7 +1384,7 @@ static void handle_dialog_event(bps_event_t *ev)
     if (g_menu_open) {
         int *idx = NULL, n = 0;
         g_menu_open = 0;
-        if (!(ctx && !strcmp(ctx, "cancel")) &&
+        if (ctx && !strcmp(ctx, "open") &&
             dialog_event_get_popuplist_selected_indices(ev, &idx, &n) == BPS_SUCCESS && n > 0)
             choose_app(idx[0]);
         if (idx)
