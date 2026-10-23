@@ -19,9 +19,9 @@
  *
  * Keys: the keyboard types into the app (symbols as the phone produces them,
  * Alt included); Alt+Backspace = Android BACK, Alt+Space = bring the app back
- * to the front, Alt+A (or a swipe down from the top) = the list of apps on
- * the server, to switch to another one, or to add one of the Android
- * device's apps (or remove one). Touch works on the whole picture.
+ * to the front, Alt+A (or a swipe down from the top) = the menu bar
+ * (menubar.c): select another of the server's apps, add one of the Android
+ * device's apps, or remove one. Touch works on the whole picture.
  *
  * Settings: data/streamand.conf, written by pairing (net.h). The first
  * start, or a key the server refuses, opens the pairing dialog: the server's
@@ -65,6 +65,7 @@
 #include <clipboard/clipboard.h>
 #include <opus/opus.h> /* third_party/build_opus.sh: libopus 1.5.2, fixed point */
 #include "jpeglib.h"
+#include "menubar.h"
 #include "net.h"
 
 /* ---------------------------------------------------------------- shared */
@@ -1111,6 +1112,7 @@ static void touch_at(int x, int y, int down)
 }
 
 static void show_app_menu(void);
+static void menu_action(int item);
 
 /* KEY (sym as the phone produced it) and NAV to the Android app */
 static void android_key(int flags, int cap, int sym, int mods)
@@ -1166,6 +1168,14 @@ static void handle_screen_event(bps_event_t *ev)
         if (id != 0)
             break;
         screen_get_event_property_iv(se, SCREEN_PROPERTY_SOURCE_POSITION, pos);
+        if (menubar_shown()) { /* the menu takes the touch, the app gets none */
+            int r = menubar_touch(type, pos[0], pos[1]);
+            g_touch = 0;
+            g_redraw = 1;
+            if (r >= 0)
+                menu_action(r);
+            break;
+        }
         touch_at(pos[0], pos[1], type != SCREEN_EVENT_MTOUCH_RELEASE);
         break;
     }
@@ -1174,19 +1184,32 @@ static void handle_screen_event(bps_event_t *ev)
 
 /*
  * Active Frame: a fixed picture (assets/cover.png), never the last screen,
- * which may show private data such as a balance.
+ * which may show private data such as a balance; a label names the app in
+ * use (the one the server says is on screen, else the one we ask for).
  */
 static void update_cover(void)
 {
     navigator_window_cover_attribute_t *a;
-    char path[PATH_MAX];
+    navigator_window_cover_label_t *label = NULL;
+    char path[PATH_MAX], title[80] = "";
+    const char *want = g_app_current[0] ? g_app_current : g_conf.profile;
+    int i;
     if (!getcwd(path, sizeof path - 32) || navigator_window_cover_attribute_create(&a) != BPS_SUCCESS)
         return;
     strcat(path, "/app/native/assets/cover.png");
     navigator_window_cover_attribute_set_file(a, path);
     navigator_window_cover_attribute_set_transition(a, NAVIGATOR_WINDOW_COVER_TRANSITION_FADE);
+    pthread_mutex_lock(&g_apps_m);
+    for (i = 0; i < g_apps_n && want[0]; i++)
+        if (!strcmp(g_app_name[i], want))
+            snprintf(title, sizeof title, "%s", g_app_title[i]);
+    pthread_mutex_unlock(&g_apps_m);
+    if (title[0] && navigator_window_cover_attribute_add_label(a, title, &label) == BPS_SUCCESS)
+        navigator_window_cover_label_set_color(label, 255, 255, 255);
     if (navigator_window_cover_update(a) != BPS_SUCCESS)
         logmsg("cover update failed: %s\n", strerror(errno));
+    if (label)
+        navigator_window_cover_label_destroy(label);
     navigator_window_cover_attribute_destroy(a);
 }
 
@@ -1208,8 +1231,10 @@ static int g_win_fullscreen = 1, g_win_unlocked = 1;
 static void apply_window(const char *why, int value)
 {
     set_active(g_win_fullscreen && g_win_unlocked);
-    if (!g_active)
+    if (!g_active) {
+        menubar_hide();
         update_cover();
+    }
     logmsg("%s %d -> active %d\n", why, value, g_active);
     g_redraw = 1;
     if (!g_active) {
@@ -1361,10 +1386,9 @@ static void start_service(void)
     navigator_invoke_invocation_destroy(inv);
 }
 
-/* the list of apps: the server's profiles, the current one selected, then
- * (for a phone that may) "Add an app" and "Remove an app" */
+/* the lists behind the menu bar's items */
 enum { MENU_NONE, MENU_APPS, MENU_ADD, MENU_REMOVE };
-static int g_menu_open, g_menu_extra; /* g_menu_extra: index of "Add an app" (-1: none) */
+static int g_menu_open;
 static void choose_app(int i);
 
 /* a tap only selects, Open confirms: the finger of the swipe that opened the
@@ -1387,12 +1411,42 @@ static void show_list(int kind, const char *title, const char **items, int n, in
         logmsg("dialog: %s\n", strerror(errno));
 }
 
+/*
+ * The menu bar (swipe down or Alt+A, again to close): "Select an app", and
+ * for a phone that may, "Add an app" and "Remove an app".
+ */
+enum { ACT_SELECT, ACT_ADD, ACT_REMOVE };
+static int g_menu_act[3];
+
 static void show_app_menu(void)
 {
-    const char *items[MAX_APPS + 2];
-    int i, n, sel = 0;
+    const char *labels[3];
+    int icons[3], n = 0;
+    if (menubar_shown()) {
+        menubar_close();
+        g_redraw = 1;
+        return;
+    }
     if (g_dialog || !g_paired)
         return;
+    labels[n] = "Select an app", icons[n] = MB_ICON_APPS, g_menu_act[n++] = ACT_SELECT;
+    pthread_mutex_lock(&g_apps_m);
+    if (g_apps_manage) {
+        labels[n] = "Add an app", icons[n] = MB_ICON_ADD, g_menu_act[n++] = ACT_ADD;
+        labels[n] = "Remove an app", icons[n] = MB_ICON_REMOVE, g_menu_act[n++] = ACT_REMOVE;
+    }
+    pthread_mutex_unlock(&g_apps_m);
+    menubar_set_items(labels, icons, n);
+    menubar_open();
+    g_touch = 0; /* the finger of the swipe no longer touches the app */
+    g_redraw = 1;
+}
+
+/* the list of the server's apps, the current one selected */
+static void show_select_menu(void)
+{
+    const char *items[MAX_APPS];
+    int i, n, sel = -1;
     pthread_mutex_lock(&g_apps_m);
     n = g_apps_n;
     for (i = 0; i < n; i++) {
@@ -1400,17 +1454,12 @@ static void show_app_menu(void)
         if (!strcmp(g_app_name[i], g_app_current))
             sel = i;
     }
-    g_menu_extra = -1;
-    if (g_apps_manage) {
-        g_menu_extra = n;
-        items[n++] = "+ Add an app...";
-        if (g_apps_n)
-            items[n++] = "- Remove an app...";
-    }
     pthread_mutex_unlock(&g_apps_m);
-    if (n < 1)
-        return; /* not connected yet: the server has not told us */
-    show_list(MENU_APPS, "Apps", items, n, g_apps_n ? sel : -1, "Open");
+    if (!n) {
+        show_alert(g_connected ? "There are no apps on the list yet." : "Not connected to the server yet.", "ok");
+        return;
+    }
+    show_list(MENU_APPS, "Select an app", items, n, sel, "Open");
 }
 
 /* the device's apps that are not on the list yet (they arrived: INSTALLED) */
@@ -1439,7 +1488,34 @@ static void show_remove_menu(void)
     for (i = 0; i < n; i++)
         items[i] = g_app_title[i];
     pthread_mutex_unlock(&g_apps_m);
+    if (!n) {
+        show_alert("There are no apps on the list.", "ok");
+        return;
+    }
     show_list(MENU_REMOVE, "Remove an app", items, n, -1, "Remove");
+}
+
+/* an item of the menu bar was tapped */
+static void menu_action(int item)
+{
+    if (item < 0 || item >= 3 || g_dialog)
+        return;
+    switch (g_menu_act[item]) {
+    case ACT_SELECT:
+        show_select_menu();
+        break;
+    case ACT_ADD:
+        if (!g_connected) {
+            show_alert("Not connected to the server yet.", "ok");
+            break;
+        }
+        send_msg(MSG_LIST_APPS, (const unsigned char *)"", 0); /* INSTALLED comes back */
+        logmsg("asking for the device's apps\n");
+        break;
+    case ACT_REMOVE:
+        show_remove_menu();
+        break;
+    }
 }
 
 /* the main loop: the device's list arrived, or the server added an app */
@@ -1507,12 +1583,7 @@ static void handle_dialog_event(bps_event_t *ev)
         g_dialog = 0;
         if (i < 0)
             return;
-        if (kind == MENU_APPS && g_menu_extra >= 0 && i == g_menu_extra) {
-            send_msg(MSG_LIST_APPS, (const unsigned char *)"", 0); /* INSTALLED comes back */
-            logmsg("asking for the device's apps\n");
-        } else if (kind == MENU_APPS && g_menu_extra >= 0 && i == g_menu_extra + 1)
-            show_remove_menu();
-        else if (kind == MENU_APPS)
+        if (kind == MENU_APPS)
             choose_app(i);
         else if (kind == MENU_ADD && i < g_inst_n) {
             send_msg(MSG_ADD_APP, (const unsigned char *)g_inst_pkg[i], strlen(g_inst_pkg[i]));
@@ -1594,6 +1665,7 @@ int main(int argc, char **argv)
         return 1;
     }
     yuv_setup();
+    menubar_init(g_sw, g_sh);
 
     dbox.ready = dbox.busy = -1;
     if (g_paired)
@@ -1694,8 +1766,11 @@ int main(int argc, char **argv)
         if (g_shown_screen < 0)
             g_touch = 0;
         look = g_connected | have_frame << 1;
+        if (menubar_moving())
+            g_redraw = 1; /* the menu bar slides: every tick */
         if (g_active && (g_redraw || look != drawn_look)) {
             draw(&frame, have_frame);
+            menubar_draw();
             eglSwapBuffers(g_dpy, g_surf);
             g_redraw = 0;
             drawn_look = look;
