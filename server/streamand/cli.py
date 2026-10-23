@@ -70,7 +70,9 @@ def cmd_pair(argv):
     code = security.new_pairing(scopes)
     print('Pairing open for %d minutes.' % security.PAIRING_MINUTES)
     print('On the phone, in StreamAnd:')
-    print('  server: %s' % ' or '.join(lan_addresses()))
+    # the phone assumes 3970 when no port is given
+    port = '' if config.HUB_PORT == 3970 else ':%d' % config.HUB_PORT
+    print('  server: %s' % ' or '.join(h + port for h in lan_addresses()))
     print('  code:   %s' % code)
     print('The phone shows this fingerprint after pairing: %s' % security.fingerprint())
 
