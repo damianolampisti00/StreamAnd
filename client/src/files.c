@@ -16,6 +16,9 @@
  * The card hides the app, which then disconnects (main.c, apply_window):
  * the upload starts once it is connected again.
  */
+/* 64-bit stat/fopen: on the SD card (/accounts/1000/removable/sdcard) the
+ * 32-bit stat() fails with EOVERFLOW ("Value too large") */
+#define _FILE_OFFSET_BITS 64
 #include <bps/dialog.h>
 #include <bps/navigator.h>
 #include <bps/navigator_invoke.h>
