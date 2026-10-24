@@ -1143,6 +1143,16 @@ static void android_key(int flags, int cap, int sym, int mods)
             g_last_input = now_ms();
             return;
         }
+        if (cap < 0x100 && ((cap | 0x20) == 'z' || (cap | 0x20) == 'x')) {
+            /* Alt+Z / Alt+X: zoom out / in with a two-finger pinch on the
+             * device (this phone sends one finger only) */
+            if (!(flags & KEY_REPEAT)) {
+                m[0] = (cap | 0x20) == 'z' ? 4 : 5; /* NAV: 4 = zoom out, 5 = zoom in */
+                send_msg(16, m, 1);
+                g_last_input = now_ms();
+            }
+            return;
+        }
     }
     if (!(flags & KEY_SYM_VALID))
         return; /* the modifier keys themselves (the server ignores them anyway) */

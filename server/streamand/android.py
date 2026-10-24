@@ -101,6 +101,7 @@ HID_KEYBOARD = bytes.fromhex(
 KEYMAP = {0xF008: 67, 0xF00D: 66, 0xF0FF: 112, 0xF009: 61,  # DEL ENTER FORWARD_DEL TAB
           0xF051: 21, 0xF052: 19, 0xF053: 22, 0xF054: 20, 0xF01B: 111}  # arrows, ESCAPE
 NAV_BACK, NAV_HOME, NAV_APP = 1, 2, 3
+PINCH_FINGERS = (0x5A00, 0x5A01)  # scrcpy pointer ids of the two pinch fingers (the phone's is -2)
 QUIT = 18  # client -> server: the app was closed, end the device session
 CLIPBOARD = 19  # client -> server: the phone's clipboard text (UTF-8)
 CAPS = 21       # client -> server: u32 flags
@@ -299,6 +300,7 @@ class Device:
         self.proc = self.video = self.ctrl = None
         self.port = None
         self.ctrl_lock = threading.Lock()
+        self.pinch_lock = threading.Lock()  # one pinch at a time
         self.w = self.h = 0
         self.changed = False
 
@@ -413,10 +415,29 @@ class Device:
             except OSError as e:
                 log('control send:', e)
 
-    def touch(self, action, x, y):
+    def touch(self, action, x, y, pointer=-2):
         # pointer -2 = generic finger; pressure u16 fixed point (0xffff = 1.0)
-        self.send(struct.pack('>BBqiiHHHii', 2, action, -2, x, y, self.w, self.h,
+        self.send(struct.pack('>BBqiiHHHii', 2, action, pointer, x, y, self.w, self.h,
                               0 if action == 1 else 0xffff, 0, 0))
+
+    def pinch(self, zoom_in):
+        """two fingers around the centre, apart (zoom in) or together (out):
+        the phone has one finger only. scrcpy makes the second finger's
+        down/up ACTION_POINTER_DOWN/UP."""
+        cx, cy = self.w // 2, self.h // 2
+        far, near, steps = self.w * 32 // 100, self.w * 12 // 100, 10
+        a, b = (near, far) if zoom_in else (far, near)
+        with self.pinch_lock:
+            self.touch(0, cx - a, cy, PINCH_FINGERS[0])
+            self.touch(0, cx + a, cy, PINCH_FINGERS[1])
+            for i in range(1, steps + 1):
+                time.sleep(0.02)
+                d = a + (b - a) * i // steps
+                self.touch(2, cx - d, cy, PINCH_FINGERS[0])
+                self.touch(2, cx + d, cy, PINCH_FINGERS[1])
+            time.sleep(0.05)  # held still: no fling at the end
+            self.touch(1, cx + b, cy, PINCH_FINGERS[1])
+            self.touch(1, cx - b, cy, PINCH_FINGERS[0])
 
     def key(self, keycode):
         for action in (0, 1):
@@ -1015,6 +1036,9 @@ class Stream:
                             self.dev.key(3)
                         elif body[0] == NAV_APP:
                             self.dev.start_app(self.app)
+                        elif body[0] in (proto.NAV_ZOOM_OUT, proto.NAV_ZOOM_IN):  # it takes ~0.3 s
+                            threading.Thread(target=self.dev.pinch, args=(body[0] == proto.NAV_ZOOM_IN,),
+                                             daemon=True).start()
                 d = c.recv(4096)
                 if not d:
                     raise EOFError

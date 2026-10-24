@@ -45,6 +45,7 @@ CAP_FILES = 32     # the phone takes FILE_OFFER (the device's downloads)
 
 # NAV
 NAV_BACK, NAV_HOME, NAV_APP = 1, 2, 3
+NAV_ZOOM_OUT, NAV_ZOOM_IN = 4, 5  # a two-finger pinch on the device
 
 AUTH_MAGIC = b's3ds-auth1'  # protocol v1's name for it; kept for compatibility
 AUTH2_MAGIC = b'streamand-auth2'

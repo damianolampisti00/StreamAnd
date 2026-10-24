@@ -123,7 +123,7 @@ first FRAME is always whole.
 | 10 | INPUT | `u32 seq` · `u16 buttons` (0) · `u16 tx` · `u16 ty` (pixels of the picture) · `u8 touch` (1 = pressed) |
 | 11 | ACK | `u32 seq` of the FRAME received |
 | 15 | KEY | `u32 sym` (BB10 KEY_SYM, Shift/Alt applied) · `u32 modifiers` |
-| 16 | NAV | `u8`: 1 = Back, 2 = Home, 3 = bring the app to the front |
+| 16 | NAV | `u8`: 1 = Back, 2 = Home, 3 = bring the app to the front, 4 = zoom out, 5 = zoom in (a two-finger pinch around the centre) |
 | 17 | ROUTE | route name, UTF-8 |
 | 18 | QUIT | none: the app was closed, end the device session now |
 | 19 | CLIPBOARD | the phone's clipboard, UTF-8, at most 4000 bytes |
@@ -143,7 +143,8 @@ Types 12–14 are reserved.
   drops a phone that sends nothing for 10 s.
 - KEY: Backspace, Enter, Delete, Tab, the arrows and Escape become Android
   keys; printable characters become text (non-ASCII ones are pasted).
-- On the phone: Alt+Backspace = NAV 1, Alt+Space = NAV 3.
+- On the phone: Alt+Backspace = NAV 1, Alt+Space = NAV 3, Alt+Z = NAV 4,
+  Alt+X = NAV 5.
 
 ## Files
 

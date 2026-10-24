@@ -107,8 +107,9 @@ mostra l'impronta del server, che deve coincidere con quella stampata da
 `streamand pair`. Il codice vale una volta, per 10 minuti.
 
 Tasti sul telefono: la tastiera scrive nell'app; **Alt+Backspace** =
-Indietro di Android, **Alt+Spazio** = riporta l'app in primo piano.
-Chiudendo l'app dal suo Active Frame la sessione sul dispositivo finisce
+Indietro di Android, **Alt+Spazio** = riporta l'app in primo piano,
+**Alt+Z** / **Alt+X** = rimpicciolisci / ingrandisci (un pizzico a due dita
+sul dispositivo). Chiudendo l'app dal suo Active Frame la sessione sul dispositivo finisce
 subito.
 
 **Notifiche.** L'app installa un piccolo servizio in background che parte
