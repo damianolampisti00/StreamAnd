@@ -88,6 +88,9 @@ session and connection (`streamand stop-all`, `streamand revoke`).
 | 29 | NOTIFY | `u32 seq` · JSON, see below |
 | 32 | PONG | none |
 | 33 | APPS | JSON `{"current", "default", "apps": [{"name", "title"}...]}`: the profiles, sent after HELLO; the phone switches with ROUTE `android:<name>` |
+| 39, 40 | FILE_DATA, FILE_END | a download, see Files below |
+| 41 | FILE_OFFER | JSON, see Files below |
+| 43 | FILE_RESULT | JSON `{"id", "ok", "text"}`: how an upload went; `text` is for the user |
 
 ### FRAME screens
 
@@ -124,11 +127,14 @@ first FRAME is always whole.
 | 17 | ROUTE | route name, UTF-8 |
 | 18 | QUIT | none: the app was closed, end the device session now |
 | 19 | CLIPBOARD | the phone's clipboard, UTF-8, at most 4000 bytes |
-| 21 | CAPS | `u32 flags`: 1 `CAP_REGIONS`, 2 `CAP_HALF`, 4 `CAP_COMPOSITE`, 8 `CAP_ODD_MOVE`, 16 `CAP_OPUS` |
+| 21 | CAPS | `u32 flags`: 1 `CAP_REGIONS`, 2 `CAP_HALF`, 4 `CAP_COMPOSITE`, 8 `CAP_ODD_MOVE`, 16 `CAP_OPUS`, 32 `CAP_FILES` |
 | 22 | REFRESH | none: send a whole picture |
 | 24, 26, 27 | AUTH2, PROOF, PAIR | see above |
 | 30 | NOTIFY_ACK | `u32 seq`: the last notification the phone has |
 | 31 | PING | none |
+| 38 | FILE_BEGIN | JSON `{"id", "name", "size", "mime"}`: an upload starts, see Files below |
+| 39, 40 | FILE_DATA, FILE_END | an upload, see Files below |
+| 42 | FILE_ACCEPT | `u32 id` · `u8 yes`: the answer to a FILE_OFFER |
 
 Types 12–14 are reserved.
 
@@ -138,6 +144,27 @@ Types 12–14 are reserved.
 - KEY: Backspace, Enter, Delete, Tab, the arrows and Escape become Android
   keys; printable characters become text (non-ASCII ones are pasted).
 - On the phone: Alt+Backspace = NAV 1, Alt+Space = NAV 3.
+
+## Files
+
+Both ways during a device session, at most 100 MB a file.
+
+- **Upload** (phone → device): FILE_BEGIN, then FILE_DATA (`u32 id` · at
+  most 32768 bytes) until `size` bytes, then FILE_END (`u32 id` · `u8
+  status`, 0 complete, 1 cancelled). The server copies the file to
+  `Download/StreamAnd` on the device (a name it has gets " (2)") and has the
+  media scanner index it, so Android's file picker shows it first under
+  Recent; then FILE_RESULT. Uploads older than a day are removed from the
+  device; an upload the phone left unfinished (it went away) is dropped.
+- **Download** (device → phone), only to a phone that sent `CAP_FILES`: the
+  server looks at the device's `Download` folder every 3 s. A file that is
+  not hidden, not partial (`.part`, `.crdownload`...), not there when the
+  session began, and with the same size and time at two looks running, is
+  offered once: FILE_OFFER `{"id", "name", "size", "mime", "ask", "yes",
+  "no", "saved", "failed"}` (the last five are texts for the user in the
+  server's language). FILE_ACCEPT with `yes` 1 makes the server send
+  FILE_DATA (`u32 id` · up to 32768 bytes) and FILE_END (`u32 id` · `u8
+  status`); a transfer cut short is offered again later.
 
 ## Notifications (ROUTE `notify`)
 

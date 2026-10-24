@@ -65,6 +65,7 @@
 #include <clipboard/clipboard.h>
 #include <opus/opus.h> /* third_party/build_opus.sh: libopus 1.5.2, fixed point */
 #include "jpeglib.h"
+#include "files.h"
 #include "menubar.h"
 #include "net.h"
 
@@ -320,9 +321,10 @@ static void *net_thread(void *arg)
         g_connected = 1;
         {
             unsigned char caps[4];
-            put_u32(caps, CAP_REGIONS | CAP_HALF | CAP_COMPOSITE | CAP_ODD_MOVE | CAP_OPUS);
+            put_u32(caps, CAP_REGIONS | CAP_HALF | CAP_COMPOSITE | CAP_ODD_MOVE | CAP_OPUS | CAP_FILES);
             send_msg(MSG_CAPS, caps, 4); /* the server may send regions */
         }
+        files_connected(1);
         send_clipboard();
         while (!g_quit && g_active) {
             int type;
@@ -337,6 +339,12 @@ static void *net_thread(void *arg)
                 break;
             case MSG_INSTALLED: /* the device's apps, after "Add an app" */
                 parse_installed((const char *)body);
+                break;
+            case MSG_FILE_OFFER: /* files.c: the device's downloads, our uploads */
+            case MSG_FILE_DATA:
+            case MSG_FILE_END:
+            case MSG_FILE_RESULT:
+                files_message(type, body, blen);
                 break;
             case 1: /* HELLO, optionally followed by the app's title */
                 if (len - 1 >= 8) {
@@ -412,6 +420,7 @@ static void *net_thread(void *arg)
         }
         logmsg("disconnected\n");
         g_connected = 0;
+        files_connected(0);
         conn_close();
         if (!g_quit && g_active)
             sleep(1);
@@ -1256,6 +1265,8 @@ static void reconnect(void)
 
 static void handle_navigator_event(bps_event_t *ev)
 {
+    if (files_navigator_event(ev)) /* the file picker's card */
+        return;
     switch (bps_event_get_code(ev)) {
     case NAVIGATOR_SWIPE_DOWN: /* the usual BB10 gesture for an app's menu */
         show_app_menu();
@@ -1412,16 +1423,17 @@ static void show_list(int kind, const char *title, const char **items, int n, in
 }
 
 /*
- * The menu bar (swipe down or Alt+A, again to close): "Select an app", and
- * for a phone that may, "Add an app" and "Remove an app".
+ * The menu bar (swipe down or Alt+A, again to close): "Select an app", "Send
+ * a file", and for a phone that may, "Add an app" and "Remove an app".
  */
-enum { ACT_SELECT, ACT_ADD, ACT_REMOVE };
-static int g_menu_act[3];
+enum { ACT_SELECT, ACT_ADD, ACT_REMOVE, ACT_SEND };
+#define MENU_ITEMS 4
+static int g_menu_act[MENU_ITEMS];
 
 static void show_app_menu(void)
 {
-    const char *labels[3];
-    int icons[3], n = 0;
+    const char *labels[MENU_ITEMS];
+    int icons[MENU_ITEMS], n = 0;
     if (menubar_shown()) {
         menubar_close();
         g_redraw = 1;
@@ -1430,6 +1442,7 @@ static void show_app_menu(void)
     if (g_dialog || !g_paired)
         return;
     labels[n] = "Select an app", icons[n] = MB_ICON_APPS, g_menu_act[n++] = ACT_SELECT;
+    labels[n] = "Send a file", icons[n] = MB_ICON_SEND, g_menu_act[n++] = ACT_SEND;
     pthread_mutex_lock(&g_apps_m);
     if (g_apps_manage) {
         labels[n] = "Add an app", icons[n] = MB_ICON_ADD, g_menu_act[n++] = ACT_ADD;
@@ -1498,11 +1511,18 @@ static void show_remove_menu(void)
 /* an item of the menu bar was tapped */
 static void menu_action(int item)
 {
-    if (item < 0 || item >= 3 || g_dialog)
+    if (item < 0 || item >= MENU_ITEMS || g_dialog)
         return;
     switch (g_menu_act[item]) {
     case ACT_SELECT:
         show_select_menu();
+        break;
+    case ACT_SEND: /* the system file picker; files.c sends what is picked */
+        if (!g_connected) {
+            show_alert("Not connected to the server yet.", "ok");
+            break;
+        }
+        files_pick();
         break;
     case ACT_ADD:
         if (!g_connected) {
@@ -1568,6 +1588,8 @@ static void choose_app(int i)
 static void handle_dialog_event(bps_event_t *ev)
 {
     const char *ctx;
+    if (bps_event_get_code(ev) == DIALOG_RESPONSE && files_dialog_event(ev)) /* a toast, an offer */
+        return;
     if (bps_event_get_code(ev) != DIALOG_RESPONSE || dialog_event_get_dialog_instance(ev) != g_dialog)
         return;
     ctx = dialog_event_get_selected_context(ev);
@@ -1692,6 +1714,7 @@ int main(int argc, char **argv)
          */
         pairing_step();
         menu_step();
+        files_step(g_group, g_dialog != 0);
         t_tick += 1000.0 / 60;
         if (!g_active || t_tick < t - 50)
             t_tick = t; /* in the background or after a stall */

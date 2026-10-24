@@ -232,6 +232,14 @@ static void icon(int kind, float x, float y, float s)
         for (i = 0; i < 3; i++)
             for (j = 0; j < 3; j++)
                 rect(x + i * (q + gap), y + j * (q + gap), q, q, c, c, c, 1);
+    } else if (kind == MB_ICON_SEND) { /* an arrow up out of a tray */
+        int k;
+        rect(x, y + s - t, s, t, c, c, c, 1);                         /* tray */
+        rect(x + (s - t) / 2, y + s * 0.2f, t, s * 0.58f, c, c, c, 1); /* shaft */
+        for (k = 0; k < 4; k++) {                                      /* head, in steps */
+            float w = t + k * s * 0.13f;
+            rect(x + (s - w) / 2, y + k * t * 0.7f, w, t * 0.7f, c, c, c, 1);
+        }
     } else { /* plus or minus */
         rect(x, y + (s - t) / 2, s, t, c, c, c, 1);
         if (kind == MB_ICON_ADD)

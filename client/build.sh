@@ -30,7 +30,7 @@ CFLAGS=(-Vgcc_ntoarmv7le -O2 -Wall -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=softfp
         -I"$TP/libjpeg-turbo/include" -I"$TP/mbedtls/include" -I"$TP/opus/include"
         -I"$QNX_TARGET/usr/include/freetype2")
 # the app
-qcc "${CFLAGS[@]}" "$HERE/src/main.c" "$HERE/src/menubar.c" "$HERE/src/net.c" -o "$STAGE/streamand" \
+qcc "${CFLAGS[@]}" "$HERE/src/main.c" "$HERE/src/menubar.c" "$HERE/src/net.c" "$HERE/src/files.c" -o "$STAGE/streamand" \
     "$TP/libjpeg-turbo/lib/armv7/libjpeg-turbo.a" "$TP/mbedtls/lib/armv7/libmbedtls_all.a" \
     "$TP/opus/lib/libopus.a" \
     -lbps -lscreen -lEGL -lGLESv2 -lasound -lsocket -lm -lclipboard -lfreetype

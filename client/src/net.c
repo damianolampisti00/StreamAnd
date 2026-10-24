@@ -356,22 +356,40 @@ static int io_read_all(unsigned char *p, size_t n)
     return 0;
 }
 
-/* one masked WebSocket frame; the caller holds g_send_lock */
+/* one masked WebSocket frame; the caller holds g_send_lock. Until 2026-10-24
+ * at most 125 bytes: a longer clipboard (or any file) never left the phone
+ * through the tunnel. */
 static int ws_write_frame(int op, const unsigned char *p, size_t n)
 {
-    unsigned char f[8 + 125];
-    size_t i;
-    if (n > 125)
+    unsigned char small[14 + 125], *f = small;
+    size_t h = 2, i;
+    int rc;
+    if (n > 125 && !(f = malloc(14 + n)))
         return -1;
     ws_mask_state ^= ws_mask_state << 13; /* xorshift: masking is not security */
     ws_mask_state ^= ws_mask_state >> 17;
     ws_mask_state ^= ws_mask_state << 5;
     f[0] = 0x80 | op;
-    f[1] = 0x80 | n;
-    put_u32(f + 2, ws_mask_state);
+    if (n <= 125)
+        f[1] = 0x80 | n;
+    else if (n <= 0xFFFF) {
+        f[1] = 0x80 | 126;
+        f[2] = n >> 8;
+        f[3] = n & 0xFF;
+        h = 4;
+    } else {
+        f[1] = 0x80 | 127;
+        for (i = 0; i < 8; i++)
+            f[2 + i] = i < 4 ? 0 : (unsigned char)(n >> (8 * (7 - i)));
+        h = 10;
+    }
+    put_u32(f + h, ws_mask_state);
     for (i = 0; i < n; i++)
-        f[6 + i] = p[i] ^ f[2 + (i & 3)];
-    return io_write(f, 6 + n);
+        f[h + 4 + i] = p[i] ^ f[h + (i & 3)];
+    rc = io_write(f, h + 4 + n);
+    if (f != small)
+        free(f);
+    return rc;
 }
 
 /* payload bytes of the downlink stream (at most n), or -1 */

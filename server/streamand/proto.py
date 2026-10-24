@@ -26,6 +26,12 @@ NOTIFY, NOTIFY_ACK, PING, PONG = 29, 30, 31, 32
 APPS = 33
 # managing the profiles from a phone (keys that open every profile)
 LIST_APPS, INSTALLED, ADD_APP, REMOVE_APP = 34, 35, 36, 37  # c->s, s->c, c->s, c->s
+# files (docs/protocol.md, Files): the phone sends one to the device
+# (BEGIN, DATA..., END), the server offers the device's downloads (OFFER;
+# ACCEPT, then DATA..., END the other way)
+FILE_BEGIN, FILE_DATA, FILE_END = 38, 39, 40       # c->s; DATA and END also s->c
+FILE_OFFER, FILE_ACCEPT, FILE_RESULT = 41, 42, 43  # s->c, c->s, s->c
+FILE_CHUNK = 32768  # at most this many bytes of a file in one FILE_DATA
 # 12-14 (SCREEN, SPEED, RESUME) are reserved: used by other clients of the
 # same protocol, never by the Android client
 
@@ -35,6 +41,7 @@ CAP_HALF = 2       # FRAME screen 4 (a region at half size, scaled up by the pho
 CAP_COMPOSITE = 4  # FRAME screen 5 (a row move plus several regions)
 CAP_ODD_MOVE = 8   # ... with an odd dy
 CAP_OPUS = 16      # AUDIO_OPUS instead of PCM AUDIO
+CAP_FILES = 32     # the phone takes FILE_OFFER (the device's downloads)
 
 # NAV
 NAV_BACK, NAV_HOME, NAV_APP = 1, 2, 3

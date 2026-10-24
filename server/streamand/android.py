@@ -45,7 +45,7 @@ import time
 import av
 from PIL import Image, ImageChops, ImageStat
 
-from . import apps, notify, proto
+from . import apps, files, notify, proto
 from .config import ANDROID_SOCK, DEPS, DEVICE_STATE, PROFILES, VOLUME_STATE, log, text
 
 # scrcpy-server must be exactly this version: its protocol is internal and
@@ -150,11 +150,16 @@ VIDEO_EXIT = 1.5
 SERIAL = None  # the device in use (adb -s), chosen by pick_device()
 
 
+def adb_argv():
+    """the command line that reaches the device in use"""
+    return [ADB] + (['-s', SERIAL] if SERIAL else [])
+
+
 def adb(*a, timeout=30):
     """adb on the device in use. A hung or missing adb is a failed command
     (returncode -1), not an exception: an exception used to kill the calling
     thread (the idle loop, which then never stopped a session again)."""
-    cmd = [ADB] + (['-s', SERIAL] if SERIAL else []) + list(a)
+    cmd = adb_argv() + list(a)
     try:
         return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -566,6 +571,7 @@ class Stream:
         self.finger_y = None     # the finger's y while it touches the phone
         self.finger_y_sent = None  # ... when the phone's picture was last sent
         self.scroll_ms = [0.0, 0, 0]  # find_scroll: total ms, calls, whole searches (for [stats])
+        self.files = files.Files(adb, adb_argv, self.send_phone)  # uploads, the device's downloads
 
     # --- device -> frames
     def decode_loop(self):
@@ -880,6 +886,15 @@ class Stream:
             self.drop(c)
             return False
 
+    def send_phone(self, typ, payload):
+        """to the phone attached now, if any"""
+        c = self.client
+        return c is not None and self.send_to(c, typ, payload)
+
+    def wants_files(self):
+        """a phone that takes the device's downloads is attached"""
+        return self.client is not None and bool(self.caps & proto.CAP_FILES)
+
     # --- phone
     def attach(self, c, early=b'', remote=None):
         c.setblocking(True)  # a socket from the hub may carry O_NONBLOCK
@@ -923,6 +938,7 @@ class Stream:
                 self.client = None
                 self.idle_since = time.monotonic()
                 log('[net] phone gone')
+                self.files.abort()  # its unfinished uploads
         try:
             c.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -934,7 +950,7 @@ class Stream:
             while True:
                 while len(buf) >= 5:
                     ln, typ = struct.unpack('<IB', buf[:5])
-                    if ln < 1 or ln > 4096:
+                    if ln < 1 or ln > (proto.FILE_CHUNK + 16 if typ == proto.FILE_DATA else 4096):
                         raise EOFError
                     if len(buf) < 4 + ln:
                         break
@@ -981,6 +997,14 @@ class Stream:
                         if self.on_quit:
                             self.on_quit()
                         raise EOFError
+                    elif typ == proto.FILE_DATA:
+                        self.files.data(body)
+                    elif typ == proto.FILE_BEGIN:
+                        self.files.begin(body)
+                    elif typ == proto.FILE_END:
+                        self.files.end(body)
+                    elif typ == proto.FILE_ACCEPT:
+                        self.files.accept(body, functools.partial(self.send_to, c))
                     elif typ in (proto.LIST_APPS, proto.ADD_APP, proto.REMOVE_APP):
                         if self.on_command:  # listing the device's apps takes seconds
                             threading.Thread(target=self.on_command, args=(c, typ, body), daemon=True).start()
@@ -1089,6 +1113,8 @@ class Service:
                 dev.start()
                 threading.Thread(target=stream.decode_loop, daemon=True).start()
                 threading.Thread(target=stream.send_loop, daemon=True).start()
+                threading.Thread(target=stream.files.watch, args=(stream.dead, stream.wants_files),
+                                 daemon=True).start()
                 if p['audio']:  # before the app: sndcpy's activity flashes by in front
                     audio = AudioCapture()
                     try:

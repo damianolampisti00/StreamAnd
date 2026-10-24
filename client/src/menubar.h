@@ -7,7 +7,7 @@
 #ifndef MENUBAR_H
 #define MENUBAR_H
 
-enum { MB_ICON_APPS, MB_ICON_ADD, MB_ICON_REMOVE };
+enum { MB_ICON_APPS, MB_ICON_ADD, MB_ICON_REMOVE, MB_ICON_SEND };
 enum { MB_NOTHING = -1, MB_CLOSED = -2 }; /* menubar_touch() besides an item */
 
 /* after GL is set up; sw, sh: the window size in pixels */

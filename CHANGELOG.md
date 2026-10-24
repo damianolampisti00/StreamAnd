@@ -2,6 +2,18 @@
 
 ## 0.2.0 (unreleased)
 
+Files between the phone and the device:
+
+- "Send a file" in the app's menu opens the BB10 file picker; the file goes
+  to `Download/StreamAnd` on the device, where Android's own file picker
+  shows it first under Recent (e.g. a web page's "attach" in a browser).
+- Files the device downloads during a session are offered to the phone;
+  Save puts them in its Downloads folder. At most 100 MB a file; uploads
+  leave the device after a day.
+- The app asks for the `access_shared` permission (the picker, Downloads).
+- Fixed: through the tunnel the app could not send a message over 125
+  bytes (a longer clipboard never arrived).
+
 Installation (phase 4):
 
 - `install.sh`: no root needed; venv, pinned Android-side programs,
