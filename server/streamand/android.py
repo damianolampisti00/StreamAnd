@@ -1026,6 +1026,8 @@ class Stream:
                         self.files.end(body)
                     elif typ == proto.FILE_ACCEPT:
                         self.files.accept(body, functools.partial(self.send_to, c))
+                    elif typ == proto.FILE_SAVED:  # adb rm: off this thread
+                        threading.Thread(target=self.files.saved, args=(body,), daemon=True).start()
                     elif typ in (proto.LIST_APPS, proto.ADD_APP, proto.REMOVE_APP):
                         if self.on_command:  # listing the device's apps takes seconds
                             threading.Thread(target=self.on_command, args=(c, typ, body), daemon=True).start()

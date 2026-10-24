@@ -362,8 +362,12 @@ static void finish_download(int ok)
     fclose(dl.f);
     dl.f = NULL;
     if (ok && dl.got == dl.size && !rename(dl.tmp, dl.path)) {
+        unsigned char s[5];
         logmsg("saved %s (%ld bytes)\n", dl.path, dl.got);
         toast_later("%s", dl.saved);
+        put_u32(s, dl.id); /* FILE_SAVED: the device may delete its copy */
+        s[4] = 1;
+        send_msg(MSG_FILE_SAVED, s, sizeof s);
     } else {
         unlink(dl.tmp);
         logmsg("download %u failed (%ld of %ld bytes)\n", dl.id, dl.got, dl.size);

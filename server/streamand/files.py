@@ -102,6 +102,7 @@ class Files:
         self.uploads = {}      # id -> [name, size, received, open temp file] (None: refused)
         self.offers = {}       # id -> (media id, path, size, mtime, app)
         self.offered = set()   # (media id, size, mtime) already offered
+        self.delivered = {}    # id -> entry sent whole, until the phone says it saved it
         self.base = None       # the newest media id when the session began: older ones are not new
         self.prev = {}         # the last look, to see a file's size settle
         self.next_id = 1
@@ -320,8 +321,29 @@ class Files:
             p.kill()
             p.wait()
         ok = sent == size
+        if ok:  # FILE_SAVED from the phone then removes it from the device
+            with self.lock:
+                self.delivered[fid] = entry
         if not gone:
             send_to(proto.FILE_END, struct.pack('<IB', fid, 0 if ok else 1))
         if not ok:  # offered again when a phone is back
             self.offered.discard((mid, size, mtime))
         log('[files] %s: %s (%s)' % (name, 'sent' if ok else 'not sent', human(sent)))
+
+    def saved(self, body):
+        """FILE_SAVED: the phone has the file whole, so the device need not
+        keep it (and its media index forgets it too)"""
+        if len(body) < 5:
+            return
+        fid, ok = struct.unpack('<IB', body[:5])
+        with self.lock:
+            entry = self.delivered.pop(fid, None)
+        if not entry or not ok:
+            return
+        path = entry[1]
+        r = self.adb('shell', 'rm -f ' + shlex.quote(path), timeout=10)
+        if r.returncode != 0:
+            log('[files] could not remove %s from the device: %s' % (path, (r.stderr or r.stdout).strip()[:200]))
+            return
+        self._scan(path)
+        log('[files] saved on the phone, removed from the device:', path)

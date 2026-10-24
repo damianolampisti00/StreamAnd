@@ -170,6 +170,21 @@ def test_accepted_offer_is_streamed():
     assert body == b'x' * 70000
     assert max(len(p) - 4 for t, p in got if t == proto.FILE_DATA) <= proto.FILE_CHUNK
     assert got[-1] == (proto.FILE_END, struct.pack('<IB', fid, 0))
+    # the phone saved it: the device's copy goes, the media index forgets it
+    f.saved(struct.pack('<IB', fid, 1))
+    shell = [c[1] for c in adb.calls if c[0] == 'shell']
+    assert "rm -f /storage/emulated/0/Download/a.bin" in shell
+    assert any('MEDIA_SCANNER' in s and 'a.bin' in s for s in shell)
+    f.saved(struct.pack('<IB', fid, 1))  # once only
+    assert sum(s.startswith('rm -f') for s in [c[1] for c in adb.calls if c[0] == 'shell']) == 1
+
+
+def test_unknown_or_unsaved_is_kept():
+    f, adb, sent = make()
+    f.saved(struct.pack('<IB', 99, 1))   # never sent
+    f.delivered[5] = (1, '/storage/emulated/0/Download/b.bin', 3, 5, '')
+    f.saved(struct.pack('<IB', 5, 0))    # the phone could not save it
+    assert not any(c[1].startswith('rm') for c in adb.calls if c[0] == 'shell')
 
 
 def test_refused_offer_is_not_sent():

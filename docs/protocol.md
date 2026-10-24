@@ -135,6 +135,7 @@ first FRAME is always whole.
 | 38 | FILE_BEGIN | JSON `{"id", "name", "size", "mime"}`: an upload starts, see Files below |
 | 39, 40 | FILE_DATA, FILE_END | an upload, see Files below |
 | 42 | FILE_ACCEPT | `u32 id` · `u8 yes`: the answer to a FILE_OFFER |
+| 44 | FILE_SAVED | `u32 id` · `u8 ok`: a download is saved on the phone; the server deletes the device's copy |
 
 Types 12–14 are reserved.
 
@@ -168,7 +169,10 @@ Both ways during a device session, at most 100 MB a file.
   "no", "saved", "failed"}` (the last five are texts for the user in the
   server's language). FILE_ACCEPT with `yes` 1 makes the server send
   FILE_DATA (`u32 id` · up to 32768 bytes) and FILE_END (`u32 id` · `u8
-  status`); a transfer cut short is offered again later.
+  status`); a transfer cut short is offered again later. Once the file is
+  whole in its place, the phone sends FILE_SAVED (`u32 id` · `u8 ok`) and
+  the server deletes the device's copy (and its media index entry), so
+  downloads do not pile up on the device. A file the phone declined stays.
 
 ## Notifications (ROUTE `notify`)
 
