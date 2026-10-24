@@ -7,8 +7,9 @@ Files between the phone and the device:
 - "Send a file" in the app's menu opens the BB10 file picker; the file goes
   to `Download/StreamAnd` on the device, where Android's own file picker
   shows it first under Recent (e.g. a web page's "attach" in a browser).
-- Files the device downloads during a session are offered to the phone;
-  Save puts them in its Downloads folder. At most 100 MB a file; uploads
+- Files any app saves on the device during a session (a browser's
+  downloads, a picture saved from Reddit...; found through Android's media
+  index) are offered to the phone; Save puts them in its Downloads folder. At most 100 MB a file; uploads
   leave the device after a day.
 - The app asks for the `access_shared` permission (the picker, Downloads).
 - Alt+Z / Alt+X zoom out / in: the server makes a two-finger pinch on the

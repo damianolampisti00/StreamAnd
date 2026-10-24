@@ -27,7 +27,9 @@ class FakeAdb:
             return subprocess.CompletedProcess(a, 0, '', '')
         if a[0] == 'shell' and a[1].startswith('ls '):
             return subprocess.CompletedProcess(a, 0, 'photo.jpg\n', '')
-        if a[0] == 'shell' and a[1].startswith('stat '):
+        if a[0] == 'shell' and a[1].startswith('content query') and 'LIMIT 1' in a[1]:
+            return subprocess.CompletedProcess(a, 0, 'Row: 0 _id=600\n', '')
+        if a[0] == 'shell' and a[1].startswith('content query'):
             return subprocess.CompletedProcess(a, 0, self.listing, '')
         if a[0] == 'shell' and 'MEDIA_SCANNER' in a[1]:
             self.done.set()
@@ -109,32 +111,50 @@ def test_abort_drops_uploads():
     assert not adb.pushed
 
 
-def test_parse_listing():
-    out = ("regular file|10|100|/sdcard/Download/a.pdf\n"
-           "directory|3488|5|/sdcard/Download/StreamAnd\n"
-           "regular empty file|0|7|/sdcard/Download/e.txt\n")
-    assert files.parse_listing(out) == {'a.pdf': (10, 100), 'e.txt': (0, 7)}
+def row(i, mid, size, path, app='com.reddit.frontpage'):
+    return 'Row: %d _id=%d, _size=%s, date_modified=100, owner_package_name=%s, _data=%s\n' % (
+        i, mid, size, app, path)
 
 
-def test_offers_only_new_steady_files():
+def test_parse_rows():
+    out = (row(0, 601, 10, '/storage/emulated/0/Pictures/Reddit/a, b.jpg')
+           + row(1, 602, 'NULL', '/storage/emulated/0/Download/x.pdf')
+           + row(2, 603, 5, '/storage/emulated/0/Android/media/com.whatsapp/x.jpg')
+           + row(3, 604, 5, '/storage/emulated/0/Download/StreamAnd/IMG_1.jpg', 'NULL')
+           + row(4, 605, 5, '/storage/emulated/0/Download/.pending-1-y.pdf')
+           + row(5, 606, 5, '/storage/emulated/0/Download/y.crdownload')
+           + row(6, 607, 7, '/storage/emulated/0/Download/doc.pdf', 'NULL'))
+    assert files.parse_rows(out) == {
+        601: ('/storage/emulated/0/Pictures/Reddit/a, b.jpg', 10, 100, 'com.reddit.frontpage'),
+        607: ('/storage/emulated/0/Download/doc.pdf', 7, 100, '')}
+
+
+def test_start_takes_the_newest_id():
     f, adb, sent = make()
-    adb.listing = 'regular file|10|100|/sdcard/Download/old.pdf\n'
     f.start()
-    grow = {'old.pdf': (10, 100), 'new.pdf': (5, 200)}
-    assert f.check(grow) == []  # first seen: maybe still being written
-    grown = {'old.pdf': (10, 100), 'new.pdf': (9, 201)}
-    assert f.check(grown) == []  # it grew
-    assert f.check(dict(grown, **{'.pending-1-x.pdf': (3, 3), 'y.part': (4, 4)})) == [('new.pdf', 9, 201)]
-    f.offer(('new.pdf', 9, 201))
+    assert f.base == 600
+    adb.listing = row(0, 601, 9, '/storage/emulated/0/Pictures/Reddit/r.jpg')
+    assert f.listing() == {601: ('/storage/emulated/0/Pictures/Reddit/r.jpg', 9, 100, 'com.reddit.frontpage')}
+    assert any('_id>600' in c[1] for c in adb.calls if c[0] == 'shell')
+
+
+def test_offers_only_steady_files():
+    f, adb, sent = make()
+    f.start()
+    path = '/storage/emulated/0/Pictures/Reddit/r.jpg'
+    assert f.check({601: (path, 5, 100, 'r')}) == []  # first seen: maybe still being written
+    assert f.check({601: (path, 9, 101, 'r')}) == []  # it grew
+    assert f.check({601: (path, 9, 101, 'r')}) == [(601, path, 9, 101, 'r')]
+    f.offer((601, path, 9, 101, 'r'))
     typ, payload = sent[-1]
     msg = json.loads(payload)
-    assert typ == proto.FILE_OFFER and msg['name'] == 'new.pdf' and msg['size'] == 9 and msg['mime'] == 'application/pdf'
-    assert f.check(grown) == []  # offered once
+    assert typ == proto.FILE_OFFER and msg['name'] == 'r.jpg' and msg['size'] == 9 and msg['mime'] == 'image/jpeg'
+    assert f.check({601: (path, 9, 101, 'r')}) == []  # offered once
 
 
 def test_accepted_offer_is_streamed():
     f, adb, sent = make()
-    key = ('a.bin', 70000, 5)
+    key = (700, '/storage/emulated/0/Download/a.bin', 70000, 5, '')
     f.offer(key)
     fid = json.loads(sent[-1][1])['id']
     got, done = [], threading.Event()
@@ -154,7 +174,7 @@ def test_accepted_offer_is_streamed():
 
 def test_refused_offer_is_not_sent():
     f, adb, sent = make()
-    f.offer(('a.bin', 3, 5))
+    f.offer((701, '/storage/emulated/0/Download/a.bin', 3, 5, ''))
     fid = json.loads(sent[-1][1])['id']
     got = []
     f.accept(struct.pack('<IB', fid, 0), lambda t, p: got.append(t) or True)

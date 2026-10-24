@@ -158,10 +158,13 @@ Both ways during a device session, at most 100 MB a file.
   Recent; then FILE_RESULT. Uploads older than a day are removed from the
   device; an upload the phone left unfinished (it went away) is dropped.
 - **Download** (device → phone), only to a phone that sent `CAP_FILES`: the
-  server looks at the device's `Download` folder every 3 s. A file that is
-  not hidden, not partial (`.part`, `.crdownload`...), not there when the
-  session began, and with the same size and time at two looks running, is
-  offered once: FILE_OFFER `{"id", "name", "size", "mime", "ask", "yes",
+  server looks at Android's media index (`content query` of
+  `content://media/external/file`, every 3 s), which has every file any app
+  saves in shared storage (a browser's `Download`, Reddit's
+  `Pictures/Reddit`...). A file added after the session began, complete
+  (`is_pending` 0), not hidden or partial (`.part`, `.crdownload`...), not
+  in an app's own `Android/` folder nor one the phone sent, and with the
+  same size and time at two looks running, is offered once: FILE_OFFER `{"id", "name", "size", "mime", "ask", "yes",
   "no", "saved", "failed"}` (the last five are texts for the user in the
   server's language). FILE_ACCEPT with `yes` 1 makes the server send
   FILE_DATA (`u32 id` · up to 32768 bytes) and FILE_END (`u32 id` · `u8

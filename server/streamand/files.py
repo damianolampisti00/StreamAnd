@@ -5,9 +5,11 @@ Uploads: the phone sends a file (FILE_BEGIN, FILE_DATA..., FILE_END); it goes
 to Download/StreamAnd on the device, and Android's file picker lists it first
 under Recent, so a web page's "attach" finds it at once.
 
-Downloads: during a session the device's Download folder is looked at every
-few seconds; a new file (its size steady for one look) is offered to the
-phone (FILE_OFFER), and streamed to it on FILE_ACCEPT."""
+Downloads: during a session Android's media index (MediaStore, which has
+every file an app saves in shared storage: a browser's Download, Reddit's
+Pictures/Reddit...) is looked at every few seconds; a new file (its size
+steady for one look) is offered to the phone (FILE_OFFER), and streamed to
+it on FILE_ACCEPT."""
 import json
 import mimetypes
 import os
@@ -25,7 +27,8 @@ from .config import DATA, log, text
 MAX_FILE = 100 * 1024 * 1024
 DEVICE_DIR = '/sdcard/Download'
 UPLOAD_DIR = DEVICE_DIR + '/StreamAnd'
-POLL = 3.0               # s between looks at the device's Download folder
+SHARED = '/storage/emulated/0/'  # MediaStore's name for /sdcard
+POLL = 3.0               # s between looks at the media index
 KEEP_UPLOADS_MIN = 24 * 60  # uploads older than this go away from the device
 PARTIAL = ('.part', '.crdownload', '.tmp', '.download', '.pending')
 UPLOAD_TMP = os.path.join(DATA, 'uploads')
@@ -50,16 +53,31 @@ def human(n):
     return '%.1f GB' % n
 
 
-def parse_listing(out):
-    """`stat -c '%F|%s|%Y|%n'` lines -> {name: (size, mtime)} of the regular files"""
+# `content query` of the media index, _data last (a path may hold ", ")
+QUERY = ('content query --uri content://media/external/file '
+         '--projection _id:_size:date_modified:owner_package_name:_data '
+         '--where "_id>%d AND is_pending=0 AND mime_type IS NOT NULL" --sort _id')
+ROW = re.compile(r'^Row: \d+ _id=(\d+), _size=(\d+|NULL), date_modified=(\d+|NULL), '
+                 r'owner_package_name=(\S*), _data=(.*)$')
+
+
+def parse_rows(out):
+    """`content query` rows -> {id: (path, size, mtime, app)} of the files
+    the phone may want: in shared storage, not an app's own folder, not
+    hidden or partial, not what the phone itself sent"""
     files = {}
     for line in out.splitlines():
-        parts = line.split('|', 3)
-        if len(parts) == 4 and parts[0].startswith('regular'):
-            try:
-                files[parts[3].rsplit('/', 1)[-1]] = (int(parts[1]), int(parts[2]))
-            except ValueError:
-                pass
+        m = ROW.match(line.rstrip('\r'))
+        if not m or m.group(2) == 'NULL':
+            continue
+        path = m.group(5)
+        name = path.rsplit('/', 1)[-1]
+        if (not path.startswith(SHARED) or path.startswith(SHARED + 'Android/')
+                or path.startswith(SHARED + UPLOAD_DIR[len('/sdcard/'):] + '/')
+                or name.startswith('.') or name.lower().endswith(PARTIAL)):
+            continue
+        files[int(m.group(1))] = (path, int(m.group(2)), int(m.group(3)) if m.group(3) != 'NULL' else 0,
+                                  '' if m.group(4) == 'NULL' else m.group(4))
     return files
 
 
@@ -82,9 +100,9 @@ class Files:
         self.adb, self.argv, self.send = adb, argv, send
         self.lock = threading.Lock()
         self.uploads = {}      # id -> [name, size, received, open temp file] (None: refused)
-        self.offers = {}       # id -> (name, size, mtime)
-        self.offered = set()   # (name, size, mtime) already offered
-        self.seen = {}         # the folder when the session began: never offered
+        self.offers = {}       # id -> (media id, path, size, mtime, app)
+        self.offered = set()   # (media id, size, mtime) already offered
+        self.base = None       # the newest media id when the session began: older ones are not new
         self.prev = {}         # the last look, to see a file's size settle
         self.next_id = 1
 
@@ -196,37 +214,45 @@ class Files:
 
     # --- device -> phone
     def listing(self):
-        """the device's Download folder, or None when adb failed"""
-        r = self.adb('shell', "stat -c '%F|%s|%Y|%n' " + DEVICE_DIR + '/* 2>/dev/null', timeout=10)
-        if r.returncode not in (0, 1):
+        """the files added to the media index since the session began, or
+        None (adb failed, or the start is not known yet)"""
+        if self.base is None:
             return None
-        return parse_listing(r.stdout)
+        r = self.adb('shell', QUERY % self.base, timeout=10)
+        if r.returncode != 0:
+            return None
+        return parse_rows(r.stdout)
 
     def start(self):
-        """at the session's start: what is there now is not new"""
-        self.seen = self.listing() or {}
-        self.prev = dict(self.seen)
+        """at the session's start: what is in the index now is not new"""
+        r = self.adb('shell', 'content query --uri content://media/external/file --projection _id '
+                     '--sort "_id DESC LIMIT 1"', timeout=10)
+        m = re.search(r'_id=(\d+)', r.stdout) if r.returncode == 0 else None
+        if m:
+            self.base = int(m.group(1))
+        elif r.returncode == 0 and 'No result' in r.stdout:
+            self.base = 0  # an empty index
+        self.prev = {}
 
     def check(self, cur):
-        """one look at the folder: the files to offer now, [(name, size, mtime)]"""
+        """one look at the index: the files to offer now, [(media id, path, size, mtime, app)]"""
         new = []
-        for name, (size, mtime) in sorted(cur.items()):
-            key = (name, size, mtime)
-            if (name.startswith('.') or name.lower().endswith(PARTIAL) or not size
-                    or self.seen.get(name) == (size, mtime) or key in self.offered):
+        for mid, (path, size, mtime, app) in sorted(cur.items()):
+            if not size or (mid, size, mtime) in self.offered:
                 continue
-            if self.prev.get(name) != (size, mtime):
+            if self.prev.get(mid) != cur[mid]:
                 continue  # still being written: one more look
             if size > MAX_FILE:
-                log('[files] %s is too big to offer (%s)' % (name, human(size)))
-                self.offered.add(key)
+                log('[files] %s is too big to offer (%s)' % (path, human(size)))
+                self.offered.add((mid, size, mtime))
                 continue
-            new.append(key)
+            new.append((mid, path, size, mtime, app))
         self.prev = cur
         return new
 
-    def offer(self, key):
-        name, size, mtime = key
+    def offer(self, entry):
+        _, path, size, _, app = entry
+        name = path.rsplit('/', 1)[-1]
         with self.lock:
             fid = self.next_id
             self.next_id += 1
@@ -237,22 +263,25 @@ class Files:
                'failed': text('file_failed', name)}
         if self.send(proto.FILE_OFFER, json.dumps(msg, ensure_ascii=False).encode()):
             with self.lock:
-                self.offers[fid] = key
-            self.offered.add(key)
-            log('[files] offered %s (%s)' % (name, human(size)))
+                self.offers[fid] = entry
+            self.offered.add((entry[0], size, entry[3]))
+            log('[files] offered %s (%s, from %s)' % (path, human(size), app or '?'))
 
     def watch(self, dead, wanted):
         """the session's thread: dead is set when it ends; wanted() says
         whether a phone that takes files is attached now"""
         self.start()
         while not dead.wait(POLL):
+            if self.base is None:  # adb was not ready at the start
+                self.start()
+                continue
             if not wanted():
                 continue
             cur = self.listing()
             if cur is None:
                 continue
-            for key in self.check(cur):
-                self.offer(key)
+            for entry in self.check(cur):
+                self.offer(entry)
 
     def accept(self, body, send_to):
         """FILE_ACCEPT: send_to(typ, payload) -> bool writes to the
@@ -261,17 +290,18 @@ class Files:
             return
         fid, yes = struct.unpack('<IB', body[:5])
         with self.lock:
-            key = self.offers.pop(fid, None)
-        if key and yes:
-            threading.Thread(target=self._send_file, args=(fid, key, send_to), daemon=True).start()
-        elif key:
-            log('[files] %s: not wanted' % key[0])
+            entry = self.offers.pop(fid, None)
+        if entry and yes:
+            threading.Thread(target=self._send_file, args=(fid, entry, send_to), daemon=True).start()
+        elif entry:
+            log('[files] %s: not wanted' % entry[1])
 
-    def _send_file(self, fid, key, send_to):
-        name, size, _ = key
+    def _send_file(self, fid, entry, send_to):
+        mid, path, size, mtime, _ = entry
+        name = path.rsplit('/', 1)[-1]
         sent, gone = 0, False
         try:
-            p = subprocess.Popen(self.argv() + ['exec-out', 'cat ' + shlex.quote(DEVICE_DIR + '/' + name)],
+            p = subprocess.Popen(self.argv() + ['exec-out', 'cat ' + shlex.quote(path)],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         except OSError as e:
             log('[files] adb:', e)
@@ -293,5 +323,5 @@ class Files:
         if not gone:
             send_to(proto.FILE_END, struct.pack('<IB', fid, 0 if ok else 1))
         if not ok:  # offered again when a phone is back
-            self.offered.discard(key)
+            self.offered.discard((mid, size, mtime))
         log('[files] %s: %s (%s)' % (name, 'sent' if ok else 'not sent', human(sent)))
