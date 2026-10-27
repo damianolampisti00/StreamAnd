@@ -981,7 +981,7 @@ class Stream:
             pass
 
     def read_loop(self, c, buf):
-        down, last = False, (0, 0)
+        down, last = [False, False], [(0, 0), (0, 0)]  # finger 0, finger 1 (a pinch)
         try:
             while True:
                 while len(buf) >= 5:
@@ -998,16 +998,23 @@ class Stream:
                                 self.cv.notify_all()
                     elif typ == 10 and len(body) >= 11:  # INPUT: touch snapshot
                         _, _, tx, ty, t = struct.unpack('<IHHHB', body[:11])
-                        if t and not down:
-                            self.dev.touch(0, tx, ty)
-                            down, last = True, (tx, ty)
-                        elif t and (tx, ty) != last:
-                            self.dev.touch(2, tx, ty)
-                            last = (tx, ty)
-                        elif not t and down:
-                            self.dev.touch(1, *last)
-                            down = False
-                        self.finger_y = ty if t else None  # a drag moves the page with it
+                        fingers = [(t, tx, ty)]
+                        if len(body) >= 16:  # a second finger
+                            tx2, ty2, t2 = struct.unpack('<HHB', body[11:16])
+                            fingers.append((t2, tx2, ty2))
+                        for i, (t, tx, ty) in enumerate(fingers):
+                            pointer = -2 if i == 0 else 1
+                            if t and not down[i]:
+                                self.dev.touch(0, tx, ty, pointer)
+                                down[i], last[i] = True, (tx, ty)
+                            elif t and (tx, ty) != last[i]:
+                                self.dev.touch(2, tx, ty, pointer)
+                                last[i] = (tx, ty)
+                            elif not t and down[i]:
+                                self.dev.touch(1, *last[i], pointer)
+                                down[i] = False
+                        # a drag moves the page with it; a pinch does not
+                        self.finger_y = last[0][1] if down[0] and not down[1] else None
                     elif typ == 15 and len(body) >= 8:  # KEY
                         sym, mods = struct.unpack('<II', body[:8])
                         if sym in KEYMAP:
@@ -1064,8 +1071,9 @@ class Stream:
             log('[net] nothing from the phone for %d s' % PHONE_SILENCE)
         except (EOFError, OSError):
             pass
-        if down:
-            self.dev.touch(1, *last)
+        for i in (0, 1):
+            if down[i]:
+                self.dev.touch(1, *last[i], -2 if i == 0 else 1)
         self.drop(c)
 
 

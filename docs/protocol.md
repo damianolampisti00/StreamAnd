@@ -120,7 +120,7 @@ first FRAME is always whole.
 
 | type | name | payload |
 |---|---|---|
-| 10 | INPUT | `u32 seq` · `u16 buttons` (0) · `u16 tx` · `u16 ty` (pixels of the picture) · `u8 touch` (1 = pressed) |
+| 10 | INPUT | `u32 seq` · `u16 buttons` (0) · `u16 tx` · `u16 ty` (pixels of the picture) · `u8 touch` (1 = pressed); optionally a second finger (a pinch): `u16 tx2` · `u16 ty2` · `u8 touch2` |
 | 11 | ACK | `u32 seq` of the FRAME received |
 | 15 | KEY | `u32 sym` (BB10 KEY_SYM, Shift/Alt applied) · `u32 modifiers` |
 | 16 | NAV | `u8`: 1 = Back, 2 = Home, 3 = bring the app to the front, 4 = zoom out, 5 = zoom in (a two-finger pinch around the centre) |

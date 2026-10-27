@@ -1100,24 +1100,32 @@ static void draw(const yuv_t *f, int have_frame)
 
 /* ----------------------------------------------------------------- input */
 
-static int g_touch, g_tx, g_ty, g_shown_screen = -1, g_shown_w, g_shown_h;
+/* finger 0, and finger 1 for a pinch */
+static int g_touch, g_tx, g_ty, g_touch2, g_tx2, g_ty2, g_shown_screen = -1, g_shown_w, g_shown_h;
 
-/* touch in pixels of the frame on screen */
-static void touch_at(int x, int y, int down)
+/*
+ * touch in pixels of the frame on screen. A finger that goes down outside
+ * the picture does not touch the app; one that moves out of it stays at the
+ * edge, so a pinch that spreads past the picture still zooms.
+ */
+static void touch_at(int finger, int x, int y, int down)
 {
+    int *t = finger ? &g_touch2 : &g_touch, *tx = finger ? &g_tx2 : &g_tx, *ty = finger ? &g_ty2 : &g_ty;
     if (!down || g_shown_screen < 0 || !g_view_w) {
-        g_touch = 0;
+        *t = 0;
         return;
     }
     x = (x - g_view_x) * g_shown_w / g_view_w;
     y = (y - g_view_y) * g_shown_h / g_view_h;
     if (x < 0 || x >= g_shown_w || y < 0 || y >= g_shown_h) {
-        g_touch = 0;
-        return;
+        if (!*t)
+            return;
+        x = x < 0 ? 0 : x >= g_shown_w ? g_shown_w - 1 : x;
+        y = y < 0 ? 0 : y >= g_shown_h ? g_shown_h - 1 : y;
     }
-    g_touch = 1;
-    g_tx = x;
-    g_ty = y;
+    *t = 1;
+    *tx = x;
+    *ty = y;
 }
 
 static void show_app_menu(void);
@@ -1186,18 +1194,21 @@ static void handle_screen_event(bps_event_t *ev)
     case SCREEN_EVENT_MTOUCH_RELEASE: {
         int id = 0;
         screen_get_event_property_iv(se, SCREEN_PROPERTY_TOUCH_ID, &id);
-        if (id != 0)
-            break;
+        if (id != 0 && id != 1)
+            break; /* two fingers: enough for a pinch */
         screen_get_event_property_iv(se, SCREEN_PROPERTY_SOURCE_POSITION, pos);
         if (menubar_shown()) { /* the menu takes the touch, the app gets none */
-            int r = menubar_touch(type, pos[0], pos[1]);
-            g_touch = 0;
+            int r;
+            g_touch = g_touch2 = 0;
+            if (id != 0)
+                break;
+            r = menubar_touch(type, pos[0], pos[1]);
             g_redraw = 1;
             if (r >= 0)
                 menu_action(r);
             break;
         }
-        touch_at(pos[0], pos[1], type != SCREEN_EVENT_MTOUCH_RELEASE);
+        touch_at(id, pos[0], pos[1], type != SCREEN_EVENT_MTOUCH_RELEASE);
         break;
     }
     }
@@ -1463,7 +1474,7 @@ static void show_app_menu(void)
     pthread_mutex_unlock(&g_apps_m);
     menubar_set_items(labels, icons, n);
     menubar_open();
-    g_touch = 0; /* the finger of the swipe no longer touches the app */
+    g_touch = g_touch2 = 0; /* the finger of the swipe no longer touches the app */
     g_redraw = 1;
 }
 
@@ -1676,7 +1687,7 @@ int main(int argc, char **argv)
     yuv_t frame; /* geometry of the picture on screen (its planes are not used) */
     uint32_t input_seq = 0;
     int have_frame = 0, rc, drawn_look = -1;
-    int up_touch = 0, up_tx = 0, up_ty = 0; /* the last INPUT sent */
+    int up_touch = 0, up_tx = 0, up_ty = 0, up_touch2 = 0, up_tx2 = 0, up_ty2 = 0; /* the last INPUT sent */
     double up_sent = 0;
     double t_stats, t_tick;
     (void)argc;
@@ -1714,7 +1725,7 @@ int main(int argc, char **argv)
     while (!g_quit) {
         bps_event_t *ev = NULL;
         int r, look, wait;
-        unsigned char in[11];
+        unsigned char in[16];
         double t = now_ms();
 
         /*
@@ -1759,19 +1770,26 @@ int main(int argc, char **argv)
          */
         if (g_connected && g_active) {
             double now = now_ms();
-            int changed = g_touch != up_touch || (g_touch && (g_tx != up_tx || g_ty != up_ty));
+            int changed = g_touch != up_touch || (g_touch && (g_tx != up_tx || g_ty != up_ty)) ||
+                          g_touch2 != up_touch2 || (g_touch2 && (g_tx2 != up_tx2 || g_ty2 != up_ty2));
             if (changed)
                 g_last_input = now;
             if (changed || (now - g_last_input < 3000 && now - up_sent >= 100) || now - up_sent >= 2000) {
                 up_touch = g_touch;
                 up_tx = g_tx;
                 up_ty = g_ty;
+                up_touch2 = g_touch2;
+                up_tx2 = g_tx2;
+                up_ty2 = g_ty2;
                 up_sent = now;
                 put_u32(in, input_seq++);
                 put_u16(in + 4, 0); /* buttons: unused by Android apps */
                 put_u16(in + 6, g_tx);
                 put_u16(in + 8, g_ty);
                 in[10] = g_touch;
+                put_u16(in + 11, g_tx2); /* the second finger (older servers ignore it) */
+                put_u16(in + 13, g_ty2);
+                in[15] = g_touch2;
                 send_msg(10, in, sizeof in);
             }
         }
@@ -1799,7 +1817,7 @@ int main(int argc, char **argv)
             pthread_mutex_unlock(&dbox.m);
         }
         if (g_shown_screen < 0)
-            g_touch = 0;
+            g_touch = g_touch2 = 0;
         look = g_connected | have_frame << 1;
         if (menubar_moving())
             g_redraw = 1; /* the menu bar slides: every tick */
