@@ -175,6 +175,21 @@ def adb_any(*a, timeout=30):
     return adb(*a, timeout=timeout)
 
 
+def close_app(pkg):
+    """end the app's process, not with force-stop: that leaves it "stopped",
+    and a stopped app gets no push messages (FCM) until it is opened again,
+    so its notifications would never come. am kill only kills an app in the
+    background: send it there first, and force-stop if it holds on."""
+    adb('shell', 'input', 'keyevent', '3')  # KEYCODE_HOME
+    for _ in range(5):
+        time.sleep(0.5)
+        adb('shell', 'am', 'kill', pkg)
+        if adb('shell', 'pidof', pkg).returncode:  # no process left
+            return
+    log('%s still running after am kill: force-stop' % pkg)
+    adb('shell', 'am', 'force-stop', pkg)
+
+
 WANTED_SERIAL = None  # --serial
 
 
@@ -1128,7 +1143,7 @@ class Service:
             if p and not p['keep_app']:
                 # nobody is watching any more: don't leave e.g. a bank app
                 # unlocked on the device; the next session asks for its PIN
-                adb('shell', 'am', 'force-stop', p['app'])
+                close_app(p['app'])
             log('session stopped')
         self.dev = self.stream = self.audio = self.prof = self.prof_p = None
 
