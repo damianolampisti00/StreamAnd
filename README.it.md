@@ -108,7 +108,7 @@ mostra l'impronta del server, che deve coincidere con quella stampata da
 
 Tasti sul telefono: la tastiera scrive nell'app; **Alt+Backspace** =
 Indietro di Android, **Alt+Spazio** = riporta l'app in primo piano,
-**Alt+Z** / **Alt+X** = rimpicciolisci / ingrandisci (un pizzico a due dita
+**Alt+0** / **Alt+$** = rimpicciolisci / ingrandisci (un pizzico a due dita
 sul dispositivo). Chiudendo l'app dal suo Active Frame la sessione sul dispositivo finisce
 subito.
 

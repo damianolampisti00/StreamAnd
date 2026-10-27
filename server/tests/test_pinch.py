@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Alt+Z / Alt+X: the two-finger pinch sent to scrcpy."""
+"""Alt+0 / Alt+$: the two-finger pinch sent to scrcpy."""
 import struct
 
 from streamand import android

@@ -1143,11 +1143,13 @@ static void android_key(int flags, int cap, int sym, int mods)
             g_last_input = now_ms();
             return;
         }
-        if (cap < 0x100 && ((cap | 0x20) == 'z' || (cap | 0x20) == 'x')) {
-            /* Alt+Z / Alt+X: zoom out / in with a two-finger pinch on the
-             * device (this phone sends one finger only) */
+        if (cap == '0' || sym == '0' || cap == '$' || sym == '$') {
+            /* Alt+0 / Alt+$: zoom out / in with a two-finger pinch on the
+             * device (this phone sends one finger only). Not Alt+Z / Alt+X:
+             * on the Q10 those type 7 and 8. Matched on the cap or the
+             * symbol, whichever of the two the keyboard gives the key */
             if (!(flags & KEY_REPEAT)) {
-                m[0] = (cap | 0x20) == 'z' ? 4 : 5; /* NAV: 4 = zoom out, 5 = zoom in */
+                m[0] = (cap == '0' || sym == '0') ? 4 : 5; /* NAV: 4 = zoom out, 5 = zoom in */
                 send_msg(16, m, 1);
                 g_last_input = now_ms();
             }

@@ -103,8 +103,8 @@ the server's fingerprint, which must match the one `streamand pair` printed.
 The code works once, for 10 minutes.
 
 Keys on the phone: the keyboard types into the app; **Alt+Backspace** =
-Android Back, **Alt+Space** = bring the app back to the front, **Alt+Z** /
-**Alt+X** = zoom out / in (a two-finger pinch on the device). Closing the
+Android Back, **Alt+Space** = bring the app back to the front, **Alt+0** /
+**Alt+$** = zoom out / in (a two-finger pinch on the device). Closing the
 app from its Active Frame ends the session on the device at once.
 
 **Notifications.** The app installs a small background service that starts

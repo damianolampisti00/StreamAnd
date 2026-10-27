@@ -13,7 +13,8 @@ Files between the phone and the device:
   and, once saved, removes them from the device. At most 100 MB a file; uploads
   leave the device after a day.
 - The app asks for the `access_shared` permission (the picker, Downloads).
-- Alt+Z / Alt+X zoom out / in: the server makes a two-finger pinch on the
+- Alt+0 / Alt+$ zoom out / in (not Alt+Z / Alt+X: on the Q10 they type
+  7 and 8): the server makes a two-finger pinch on the
   device (the phone sends one finger only, so a page stuck zoomed in, e.g.
   after a text field took focus, could not be zoomed out).
 - Fixed: through the tunnel the app could not send a message over 125

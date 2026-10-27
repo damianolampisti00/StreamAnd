@@ -144,8 +144,8 @@ Types 12–14 are reserved.
   drops a phone that sends nothing for 10 s.
 - KEY: Backspace, Enter, Delete, Tab, the arrows and Escape become Android
   keys; printable characters become text (non-ASCII ones are pasted).
-- On the phone: Alt+Backspace = NAV 1, Alt+Space = NAV 3, Alt+Z = NAV 4,
-  Alt+X = NAV 5.
+- On the phone: Alt+Backspace = NAV 1, Alt+Space = NAV 3, Alt+0 = NAV 4,
+  Alt+$ = NAV 5.
 
 ## Files
 
