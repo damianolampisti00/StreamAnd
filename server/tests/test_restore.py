@@ -95,6 +95,18 @@ def test_unrestored_state_blocks_a_new_session(dev):
         android.Device(720, 200, 30, 8000000, 1.3, True).setup_display()
 
 
+def test_app_switch_keeps_the_display_and_the_originals(dev):
+    settings, wm = dev.settings.copy(), dict(dev.wm)
+    first = android.Device(720, 200, 30, 8000000, 1.3, True)
+    first.setup_display()
+    assert first.stop(restore=False)
+    assert dev.wm == {'size': '720x720', 'density': '200'}  # not back to the device's own size
+    android.Device(720, 240, 30, 8000000, 1.0, True, kept=True).setup_display()
+    assert dev.wm == {'size': '720x720', 'density': '240'}
+    assert android.restore_display()
+    assert (dev.settings, dev.wm) == (settings, wm)  # the originals, not the first app's
+
+
 def test_volume(dev):
     android.save_state(android.VOLUME_STATE, {'volume': 7, 'serial': None})
     dev.volume = 0

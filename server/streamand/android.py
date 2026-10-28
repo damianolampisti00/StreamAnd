@@ -309,9 +309,10 @@ def read_exact(s, n):
 class Device:
     """scrcpy-server on the device: video in, control out"""
 
-    def __init__(self, size, dpi, fps, bitrate, font_scale, immersive):
+    def __init__(self, size, dpi, fps, bitrate, font_scale, immersive, kept=False):
         self.size, self.dpi, self.fps, self.bitrate = size, dpi, fps, bitrate
         self.font_scale, self.immersive = font_scale, immersive
+        self.kept = kept  # an app switch: the display still has the last app's settings
         self.proc = self.video = self.ctrl = None
         self.port = None
         self.ctrl_lock = threading.Lock()
@@ -321,19 +322,23 @@ class Device:
 
     def setup_display(self):
         """square size, density, text size, no status bar (Android 10 still
-        has policy_control); the old settings go to STATE first"""
-        if os.path.exists(STATE):  # an earlier run did not restore: finish that first
-            log('restoring after an unclean exit')
-            if not restore_display():  # else its session values would be saved as the originals
-                raise RuntimeError('the device still has an earlier session\'s settings')
-        orig = {}
-        for k in SETTINGS:
-            r = adb('shell', 'settings', 'get', *k)
-            if r.returncode:
-                raise RuntimeError('settings get: the device does not answer')
-            orig['%s %s' % k] = r.stdout.strip()
-        save_state(STATE, {'serial': SERIAL, 'settings': orig,
-                           'wm': {'size': read_wm('size'), 'density': read_wm('density')}})
+        has policy_control); the old settings go to STATE first. On an app
+        switch STATE already holds them and the display is not restored in
+        between: the device would go back to its own size and the next app
+        would lay out twice"""
+        if not (self.kept and os.path.exists(STATE)):
+            if os.path.exists(STATE):  # an earlier run did not restore: finish that first
+                log('restoring after an unclean exit')
+                if not restore_display():  # else its session values would be saved as the originals
+                    raise RuntimeError('the device still has an earlier session\'s settings')
+            orig = {}
+            for k in SETTINGS:
+                r = adb('shell', 'settings', 'get', *k)
+                if r.returncode:
+                    raise RuntimeError('settings get: the device does not answer')
+                orig['%s %s' % k] = r.stdout.strip()
+            save_state(STATE, {'serial': SERIAL, 'settings': orig,
+                               'wm': {'size': read_wm('size'), 'density': read_wm('density')}})
         self.changed = True
         adb('shell', 'wm', 'size', '%dx%d' % (self.size, self.size))
         adb('shell', 'wm', 'density', str(self.dpi))
@@ -484,7 +489,9 @@ class Device:
         self.send(struct.pack('>BHHHB', 12, 1, 0, 0, len(name)) + name +
                   struct.pack('>H', len(HID_KEYBOARD)) + HID_KEYBOARD)
 
-    def stop(self):
+    def stop(self, restore=True):
+        """restore=False (an app switch) leaves the display's settings for
+        the next session; True is returned then"""
         for s in (self.video, self.ctrl):
             if s:
                 try:
@@ -500,9 +507,11 @@ class Device:
         if self.port:
             adb('forward', '--remove', 'tcp:%d' % self.port)
         # cleanup=true on the device restores power and stay-awake by itself
-        if self.changed:
+        kept = self.changed and not restore
+        if self.changed and restore:
             restore_display()  # if it fails, STATE stays and the idle loop retries
-            self.changed = False
+        self.changed = False
+        return kept
 
 
 class AudioCapture:
@@ -1151,11 +1160,11 @@ class Service:
         with self.lock:
             if self.running() and self.prof == name:
                 return self.stream
-            self._stop()  # another app's session, or a dead one
+            kept = self._stop(restore=False)  # another app's session, or a dead one
             pick_device(self.a.serial)
             a, p = self.a, self.profiles[name]
             self.prof_p = p
-            dev = Device(a.size, p['dpi'], a.fps, a.bitrate, p['font_scale'], not a.no_immersive)
+            dev = Device(a.size, p['dpi'], a.fps, a.bitrate, p['font_scale'], not a.no_immersive, kept)
             stream = Stream(dev, p['app'], p['title'], a.quality, p['audio'])
             audio = None
             try:
@@ -1190,7 +1199,10 @@ class Service:
             log('streaming', p['app'], 'as', p['title'], 'with audio' if audio else '')
             return stream
 
-    def _stop(self):
+    def _stop(self, restore=True):
+        """restore=False: the device's display keeps the session's settings
+        (an app switch); returns True when it did"""
+        kept = False
         if self.stream:
             self.stream.dead.set()
             with self.stream.cv:
@@ -1198,7 +1210,7 @@ class Service:
         if self.audio:
             self.audio.stop()
         if self.dev:
-            self.dev.stop()
+            kept = self.dev.stop(restore)
             p = self.prof_p or {}  # (it may have been removed from the profiles meanwhile)
             if p and not p['keep_app']:
                 # nobody is watching any more: don't leave e.g. a bank app
@@ -1206,6 +1218,7 @@ class Service:
                 close_app(p['app'])
             log('session stopped')
         self.dev = self.stream = self.audio = self.prof = self.prof_p = None
+        return kept
 
     def stop(self):
         with self.lock:
