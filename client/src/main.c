@@ -431,20 +431,49 @@ static void *net_thread(void *arg)
 
 /* ----------------------------------------------------------------- audio */
 
-/* The routed device ("defaultp", as mm_renderer uses), as media: it follows
- * the current output (Bluetooth A2DP, headphones, speaker) and the media
- * volume. snd_pcm_open_preferred is the phone's own codec: on 2026-10-28 it
- * played on the speaker at full volume with a Bluetooth headset connected,
- * deaf to the volume keys (seen in Feather, which opened it the same way). */
+/* The device the audio router sends media to right now, as media: "path" in
+ * its PPS object, /dev/snd/a2dpp with a Bluetooth headset,
+ * /dev/snd/pcmPreferredp for the speaker (what mm_renderer plays into).
+ * Neither snd_pcm_open_preferred nor the name "default" follow it: on
+ * 2026-10-28 both played on the speaker at full volume with a Bluetooth
+ * headset connected, deaf to the volume keys. audio_path is the one open. */
 static unsigned int audioman;
+static char audio_path[128];
+
+static void routed_path(char *out, size_t size)
+{
+    char buf[512];
+    const char *p;
+    ssize_t n;
+    int fd = open("/pps/services/audio/devices/default", O_RDONLY);
+    out[0] = 0;
+    if (fd < 0)
+        return;
+    n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0)
+        return;
+    buf[n] = 0;
+    if (!(p = strstr(buf, "\npath::")))
+        return;
+    p += 7;
+    n = strcspn(p, "\n");
+    if ((size_t)n < size) {
+        memcpy(out, p, n);
+        out[n] = 0;
+    }
+}
 
 static int audio_open(snd_pcm_t **h)
 {
-    char name[] = "/dev/snd/defaultp";
-    int card, dev, rc;
-    rc = audio_manager_snd_pcm_open_name(AUDIO_TYPE_MULTIMEDIA, h, &audioman, name, SND_PCM_OPEN_PLAYBACK);
-    if (rc < 0) {
-        logmsg("audio defaultp: %s, trying the preferred device\n", snd_strerror(rc));
+    int card, dev, rc = -ENOENT;
+    routed_path(audio_path, sizeof audio_path);
+    if (audio_path[0])
+        rc = audio_manager_snd_pcm_open_name(AUDIO_TYPE_MULTIMEDIA, h, &audioman, audio_path, SND_PCM_OPEN_PLAYBACK);
+    if (rc >= 0)
+        logmsg("audio on %s\n", audio_path);
+    else {
+        logmsg("audio '%s': %s, trying the preferred device\n", audio_path, snd_strerror(rc));
         audioman = 0;
         rc = snd_pcm_open_preferred(h, &card, &dev, SND_PCM_OPEN_PLAYBACK);
     }
@@ -457,6 +486,20 @@ static void audio_close(snd_pcm_t *h)
     if (audioman)
         audio_manager_free_handle(audioman);
     audioman = 0;
+}
+
+/* A headset connected or gone: the router has a new path (checked once a
+ * second while playing). */
+static int route_changed(void)
+{
+    static double at;
+    char p[sizeof audio_path];
+    double now = now_ms();
+    if (now - at < 1000)
+        return 0;
+    at = now;
+    routed_path(p, sizeof p);
+    return p[0] && strcmp(p, audio_path) != 0;
 }
 
 static void *audio_thread(void *arg)
@@ -638,7 +681,7 @@ static void *audio_thread(void *arg)
             if (s.status == SND_PCM_STATUS_UNDERRUN || s.status == SND_PCM_STATUS_READY)
                 snd_pcm_plugin_prepare(h, SND_PCM_CHANNEL_PLAYBACK);
         }
-        if (g_audio_rate != rate) { /* server changed: reopen */
+        if (g_audio_rate != rate || route_changed()) { /* server or output changed: reopen */
             audio_close(h);
             h = NULL;
             dry_since = 0;
