@@ -1102,6 +1102,14 @@ static void draw(const yuv_t *f, int have_frame)
 
 /* finger 0, and finger 1 for a pinch */
 static int g_touch, g_tx, g_ty, g_touch2, g_tx2, g_ty2, g_shown_screen = -1, g_shown_w, g_shown_h;
+/*
+ * per finger: down but not sent yet / lifted before its down went out. The
+ * uplink sends snapshots once a tick, so a tap whose TOUCH and RELEASE come
+ * in the same tick would never reach the app. Near the bottom edge that is
+ * the rule: the system holds those touches (is it its swipe up?) and then
+ * hands both over at once. Such a tap goes out as a down, then the release.
+ */
+static int g_unsent[2], g_lift[2];
 
 /*
  * touch in pixels of the frame on screen. A finger that goes down outside
@@ -1112,7 +1120,10 @@ static void touch_at(int finger, int x, int y, int down)
 {
     int *t = finger ? &g_touch2 : &g_touch, *tx = finger ? &g_tx2 : &g_tx, *ty = finger ? &g_ty2 : &g_ty;
     if (!down || g_shown_screen < 0 || !g_view_w) {
-        *t = 0;
+        if (!down && *t && g_unsent[finger])
+            g_lift[finger] = 1; /* released once the down is sent */
+        else
+            *t = 0;
         return;
     }
     x = (x - g_view_x) * g_shown_w / g_view_w;
@@ -1123,6 +1134,9 @@ static void touch_at(int finger, int x, int y, int down)
         x = x < 0 ? 0 : x >= g_shown_w ? g_shown_w - 1 : x;
         y = y < 0 ? 0 : y >= g_shown_h ? g_shown_h - 1 : y;
     }
+    if (!*t)
+        g_unsent[finger] = 1;
+    g_lift[finger] = 0;
     *t = 1;
     *tx = x;
     *ty = y;
@@ -1791,6 +1805,11 @@ int main(int argc, char **argv)
                 put_u16(in + 13, g_ty2);
                 in[15] = g_touch2;
                 send_msg(10, in, sizeof in);
+                g_unsent[0] = g_unsent[1] = 0;
+                if (g_lift[0])
+                    g_touch = g_lift[0] = 0; /* the next tick sends the release */
+                if (g_lift[1])
+                    g_touch2 = g_lift[1] = 0;
             }
         }
 
