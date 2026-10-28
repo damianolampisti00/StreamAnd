@@ -153,6 +153,7 @@ VIDEO_MIN_SENDS = 8
 VIDEO_WINDOW = 1.0
 VIDEO_MAX_AREA = 0.6
 VIDEO_FPS = 20  # 12 looked jerky
+VIDEO_FPS_SAVING = 15  # the phone in Battery Saving Mode (POWER): ~25% fewer bytes and decodes
 VIDEO_QUALITY = 60
 VIDEO_EXIT = 1.5
 
@@ -651,6 +652,7 @@ class Stream:
         self.on_command = None   # LIST_APPS / ADD_APP / REMOVE_APP from the phone
         self.st = [0, 0.0, 0, time.monotonic(), 0.0]  # frames, encode s, bytes, since, area
         self.caps = 0            # CAPS of the attached phone
+        self.saving = False      # the attached phone is in Battery Saving Mode (POWER)
         self.remote = False      # it came through the tunnel (the bridge on this host)
         self.client_y = None     # luma of what the phone shows (regions are measured against it)
         self.video = None        # box of a playing video (sent at half size), or None
@@ -749,7 +751,7 @@ class Stream:
                             self.gen != self.sent_gen or self.force_box):
                         if not (self.video and now < self.next_send):
                             break
-                        wait = self.next_send - now  # video: at most VIDEO_FPS
+                        wait = self.next_send - now  # video: at most video_fps()
                     if self.pending:  # the last minor change goes out once things are still
                         if self.pending[2] + SETTLE <= now:
                             self.publish(*self.pending[:2])
@@ -858,7 +860,7 @@ class Stream:
                         else:  # only the region changed on the phone
                             self.client_y = ref.copy()
                             self.client_y.paste(y.crop(box), box[:2])
-                        self.next_send = t0 + 1 / VIDEO_FPS if self.video else 0
+                        self.next_send = t0 + 1 / self.video_fps() if self.video else 0
                         self.watch_video(t0, box, f.width, f.height)
             self.stats(t1 - t0, len(jpg), img.size[0] * img.size[1] / (f.width * f.height))
 
@@ -890,7 +892,7 @@ class Stream:
                     for b in boxes:
                         model.paste(y.crop(b), b[:2])
                     self.client_y = model
-                    self.next_send = t0 + 1 / VIDEO_FPS if self.video else 0
+                    self.next_send = t0 + 1 / self.video_fps() if self.video else 0
                     self.watch_video(t0, 'full' if move else functools.reduce(union, boxes), W, H)
         if move:
             self.scrolls += 1
@@ -915,7 +917,10 @@ class Stream:
         self.video = align32(u, w, h)
         self.video_last = t
         log('[video] %dx%d at %d,%d: half size, %d fps, quality %d' % (
-            box_desc(self.video) + (VIDEO_FPS, VIDEO_QUALITY)))
+            box_desc(self.video) + (self.video_fps(), VIDEO_QUALITY)))
+
+    def video_fps(self):
+        return VIDEO_FPS_SAVING if self.saving else VIDEO_FPS
 
     def stats(self, enc, size, area):
         s = self.st
@@ -1003,7 +1008,7 @@ class Stream:
             self.idle_since = None
             self.credits = CREDITS
             self.sent_gen = -1  # a fresh connection always gets a whole frame
-            self.caps, self.client_y = 0, None
+            self.caps, self.client_y, self.saving = 0, None, False
             if remote is not None:  # the hub says whether it came through the bridge
                 self.remote = remote
             else:  # older hand-overs: the bridge connects to the hub from this host
@@ -1089,6 +1094,11 @@ class Stream:
                             if self.client is c:
                                 self.caps = struct.unpack('<I', body[:4])[0]
                         log('[net] phone caps 0x%x' % self.caps)
+                    elif typ == proto.POWER and body:
+                        with self.cv:
+                            if self.client is c:
+                                self.saving = body[0] == 1
+                        log('[net] phone battery saving %s' % ('on' if body[0] == 1 else 'off'))
                     elif typ == CLIPBOARD and body:
                         self.dev.set_clipboard(body.decode('utf-8', 'replace'))
                         log('clipboard from the phone: %d bytes' % len(body))

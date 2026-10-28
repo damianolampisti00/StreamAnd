@@ -303,6 +303,72 @@ static void parse_installed(const char *json)
     logmsg("%d apps on the device to add\n", n);
 }
 
+/* ----------------------------------------------------------------- power */
+
+/* Battery Saving Mode, from the "smart triggers" status object: msg
+ * "launched" for the powersaving profile when it starts, "reverted" when it
+ * ends. The server sends videos at fewer frames per second meanwhile. */
+#define BFX_STATUS "/pps/services/bfx/status"
+static volatile int g_saving;
+
+/* a "name::text" line of a PPS message (names also appear inside JSON) */
+static int pps_str(const char *buf, const char *name, char *out, size_t len)
+{
+    size_t nl = strlen(name), n;
+    const char *p = buf;
+    for (;;) {
+        if (!strncmp(p, name, nl) && !strncmp(p + nl, "::", 2))
+            break;
+        if (!(p = strchr(p, '\n')))
+            return 0;
+        p++;
+    }
+    p += nl + 2;
+    n = strcspn(p, "\n");
+    n = n < len - 1 ? n : len - 1;
+    memcpy(out, p, n);
+    out[n] = '\0';
+    return 1;
+}
+
+static void send_power(void)
+{
+    unsigned char m = g_saving;
+    send_msg(MSG_POWER, &m, 1);
+}
+
+static void *power_thread(void *arg)
+{
+    char buf[1024], s[128];
+    int profile = 0; /* the last profile_uri was the powersaving one */
+    (void)arg;
+    while (!g_quit) {
+        int fd = open(BFX_STATUS "?wait,delta", O_RDONLY);
+        ssize_t n;
+        if (fd < 0) {
+            sleep(60);
+            continue;
+        }
+        while ((n = read(fd, buf, sizeof buf - 1)) > 0) {
+            buf[n] = '\0';
+            if (pps_str(buf, "profile_uri", s, sizeof s))
+                profile = strstr(s, "mode=powersaving") != NULL;
+            if (profile && pps_str(buf, "msg", s, sizeof s)) {
+                int v = !strcmp(s, "launched") ? 1 : !strcmp(s, "reverted") ? 0 : g_saving;
+                if (v != g_saving) {
+                    g_saving = v;
+                    logmsg("battery saving %s\n", v ? "on" : "off");
+                    if (g_connected)
+                        send_power();
+                }
+            }
+        }
+        close(fd);
+        sleep(60);
+    }
+    return NULL;
+}
+
 static void *net_thread(void *arg)
 {
     unsigned char *body = NULL;
@@ -333,6 +399,7 @@ static void *net_thread(void *arg)
             put_u32(caps, CAP_REGIONS | CAP_HALF | CAP_COMPOSITE | CAP_ODD_MOVE | CAP_OPUS | CAP_FILES);
             send_msg(MSG_CAPS, caps, 4); /* the server may send regions */
         }
+        send_power();
         files_connected(1);
         send_clipboard();
         while (!g_quit && g_active) {
@@ -1807,7 +1874,7 @@ static void pairing_step(void)
 
 int main(int argc, char **argv)
 {
-    pthread_t th_net, th_audio, th_decode;
+    pthread_t th_net, th_audio, th_decode, th_power;
     yuv_t frame; /* geometry of the picture on screen (its planes are not used) */
     uint32_t input_seq = 0;
     int have_frame = 0, rc, drawn_look = -1;
@@ -1843,6 +1910,7 @@ int main(int argc, char **argv)
     pthread_create(&th_net, NULL, net_thread, NULL);
     pthread_create(&th_audio, NULL, audio_thread, NULL);
     pthread_create(&th_decode, NULL, decode_thread, NULL);
+    pthread_create(&th_power, NULL, power_thread, NULL);
 
     t_stats = t_tick = now_ms();
     while (!g_quit) {

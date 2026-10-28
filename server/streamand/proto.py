@@ -32,6 +32,7 @@ LIST_APPS, INSTALLED, ADD_APP, REMOVE_APP = 34, 35, 36, 37  # c->s, s->c, c->s, 
 FILE_BEGIN, FILE_DATA, FILE_END = 38, 39, 40       # c->s; DATA and END also s->c
 FILE_OFFER, FILE_ACCEPT, FILE_RESULT = 41, 42, 43  # s->c, c->s, s->c
 FILE_SAVED = 44  # c->s: a download is whole on the phone, the device may delete it
+POWER = 45  # c->s: u8, 1 = the phone is in Battery Saving Mode
 FILE_CHUNK = 32768  # at most this many bytes of a file in one FILE_DATA
 # 12-14 (SCREEN, SPEED, RESUME) are reserved: used by other clients of the
 # same protocol, never by the Android client
