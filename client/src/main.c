@@ -307,7 +307,9 @@ static void parse_installed(const char *json)
 
 /* Battery Saving Mode, from the "smart triggers" status object: msg
  * "launched" for the powersaving profile when it starts, "reverted" when it
- * ends. The server sends videos at fewer frames per second meanwhile. */
+ * ends. A reboot ends it without "reverted" and the object outlives the
+ * reboot, so a launch dated before this boot is off. The server sends videos
+ * at fewer frames per second meanwhile. */
 #define BFX_STATUS "/pps/services/bfx/status"
 static volatile int g_saving;
 
@@ -329,6 +331,18 @@ static int pps_str(const char *buf, const char *name, char *out, size_t len)
     memcpy(out, p, n);
     out[n] = '\0';
     return 1;
+}
+
+/* "accessed_date" (unix seconds) of the status earlier than this boot */
+static int before_boot(const char *buf)
+{
+    const char *p = strstr(buf, "\"accessed_date\":");
+    struct timespec rt, mono;
+    if (!p)
+        return 0;
+    clock_gettime(CLOCK_REALTIME, &rt);
+    clock_gettime(CLOCK_MONOTONIC, &mono);
+    return strtoll(p + 16, NULL, 10) < (long long)(rt.tv_sec - mono.tv_sec);
 }
 
 static void send_power(void)
@@ -354,7 +368,7 @@ static void *power_thread(void *arg)
             if (pps_str(buf, "profile_uri", s, sizeof s))
                 profile = strstr(s, "mode=powersaving") != NULL;
             if (profile && pps_str(buf, "msg", s, sizeof s)) {
-                int v = !strcmp(s, "launched") ? 1 : !strcmp(s, "reverted") ? 0 : g_saving;
+                int v = !strcmp(s, "launched") ? !before_boot(buf) : !strcmp(s, "reverted") ? 0 : g_saving;
                 if (v != g_saving) {
                     g_saving = v;
                     logmsg("battery saving %s\n", v ? "on" : "off");
