@@ -42,6 +42,7 @@
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
 #include <sys/asoundlib.h>
+#include <audio/audio_manager_routing.h>
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -430,6 +431,34 @@ static void *net_thread(void *arg)
 
 /* ----------------------------------------------------------------- audio */
 
+/* The routed device ("defaultp", as mm_renderer uses), as media: it follows
+ * the current output (Bluetooth A2DP, headphones, speaker) and the media
+ * volume. snd_pcm_open_preferred is the phone's own codec: on 2026-10-28 it
+ * played on the speaker at full volume with a Bluetooth headset connected,
+ * deaf to the volume keys (seen in Feather, which opened it the same way). */
+static unsigned int audioman;
+
+static int audio_open(snd_pcm_t **h)
+{
+    char name[] = "/dev/snd/defaultp";
+    int card, dev, rc;
+    rc = audio_manager_snd_pcm_open_name(AUDIO_TYPE_MULTIMEDIA, h, &audioman, name, SND_PCM_OPEN_PLAYBACK);
+    if (rc < 0) {
+        logmsg("audio defaultp: %s, trying the preferred device\n", snd_strerror(rc));
+        audioman = 0;
+        rc = snd_pcm_open_preferred(h, &card, &dev, SND_PCM_OPEN_PLAYBACK);
+    }
+    return rc;
+}
+
+static void audio_close(snd_pcm_t *h)
+{
+    snd_pcm_close(h);
+    if (audioman)
+        audio_manager_free_handle(audioman);
+    audioman = 0;
+}
+
 static void *audio_thread(void *arg)
 {
     snd_pcm_t *h = NULL;
@@ -442,7 +471,7 @@ static void *audio_thread(void *arg)
         size_t got;
         if (!g_active) { /* in the background: no silence to play, free the device */
             if (h) {
-                snd_pcm_close(h);
+                audio_close(h);
                 h = NULL;
                 logmsg("audio closed (background)\n");
             }
@@ -456,7 +485,7 @@ static void *audio_thread(void *arg)
         if (!h) {
             snd_pcm_channel_params_t pp;
             snd_pcm_channel_setup_t su;
-            int card, dev, rc;
+            int rc;
             /* no sound from this server (e.g. an Android app without audio):
              * sleep until a HELLO brings a rate (it signals ring.c); until
              * 2026-10-18 this polled 20 times a second */
@@ -469,7 +498,7 @@ static void *audio_thread(void *arg)
             if (!g_active)
                 continue;
             rate = g_audio_rate;
-            if ((rc = snd_pcm_open_preferred(&h, &card, &dev, SND_PCM_OPEN_PLAYBACK)) < 0) {
+            if ((rc = audio_open(&h)) < 0) {
                 logmsg("audio open: %s\n", snd_strerror(rc));
                 h = NULL;
                 sleep(2);
@@ -489,7 +518,7 @@ static void *audio_thread(void *arg)
             pp.format.format = SND_PCM_SFMT_S16_LE;
             if ((rc = snd_pcm_plugin_params(h, &pp)) < 0) {
                 logmsg("audio params: %s (%u)\n", snd_strerror(rc), pp.why_failed);
-                snd_pcm_close(h);
+                audio_close(h);
                 h = NULL;
                 sleep(2);
                 continue;
@@ -610,7 +639,7 @@ static void *audio_thread(void *arg)
                 snd_pcm_plugin_prepare(h, SND_PCM_CHANNEL_PLAYBACK);
         }
         if (g_audio_rate != rate) { /* server changed: reopen */
-            snd_pcm_close(h);
+            audio_close(h);
             h = NULL;
             dry_since = 0;
         } else if (buffering && !got) {
@@ -622,7 +651,7 @@ static void *audio_thread(void *arg)
             if (!dry_since)
                 dry_since = now;
             else if (now - dry_since > 2000) {
-                snd_pcm_close(h);
+                audio_close(h);
                 h = NULL;
                 dry_since = 0;
                 logmsg("audio idle: device closed\n");
@@ -635,7 +664,7 @@ static void *audio_thread(void *arg)
             dry_since = 0;
     }
     if (h)
-        snd_pcm_close(h);
+        audio_close(h);
     return NULL;
 }
 
