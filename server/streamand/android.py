@@ -34,6 +34,7 @@ import io
 import json
 import os
 import random
+import re
 import shutil
 import signal
 import socket
@@ -101,6 +102,10 @@ HID_KEYBOARD = bytes.fromhex(
 KEYMAP = {0xF008: 67, 0xF00D: 66, 0xF0FF: 112, 0xF009: 61,  # DEL ENTER FORWARD_DEL TAB
           0xF051: 21, 0xF052: 19, 0xF053: 22, 0xF054: 20, 0xF01B: 111}  # arrows, ESCAPE
 NAV_BACK, NAV_HOME, NAV_APP = 1, 2, 3
+# Android's landscape requests (setRequestedOrientation): LANDSCAPE,
+# SENSOR_LANDSCAPE, REVERSE_LANDSCAPE, USER_LANDSCAPE. See follow_orientation.
+LANDSCAPE = (0, 6, 8, 11)
+
 PINCH_FINGERS = (0x5A00, 0x5A01)  # scrcpy pointer ids of the two pinch fingers (the phone's is -2)
 QUIT = 18  # client -> server: the app was closed, end the device session
 CLIPBOARD = 19  # client -> server: the phone's clipboard text (UTF-8)
@@ -317,6 +322,7 @@ class Device:
         self.port = None
         self.ctrl_lock = threading.Lock()
         self.pinch_lock = threading.Lock()  # one pinch at a time
+        self.wm_lock = threading.Lock()  # follow_orientation vs restoring the display
         self.w = self.h = 0
         self.changed = False
 
@@ -489,6 +495,43 @@ class Device:
         self.send(struct.pack('>BHHHB', 12, 1, 0, 0, len(name)) + name +
                   struct.pack('>H', len(HID_KEYBOARD)) + HID_KEYBOARD)
 
+    def follow_orientation(self, dead):
+        """A square display is portrait to Android, so an app asking for
+        landscape waits for a configuration that never comes: YouTube's
+        full screen button did nothing (2026-10-28, setRequestedOrientation
+        6 on the 720x720 display). While the focused app asks for landscape
+        the display is made 2 px shorter than it is wide, then square again;
+        the phone gets a 720x718 picture meanwhile. Checked once a second
+        (dumpsys takes ~60 ms) until `dead` is set."""
+        while not dead.wait(1):
+            out = adb('shell', 'dumpsys', 'window', 'displays', timeout=10).stdout
+            focus = re.search(r'mFocusedApp=AppWindowToken\{(\w+)', out)
+            cur = re.search(r' cur=(\d+)x(\d+)', out)
+            base = re.search(r' base=(\d+)x(\d+)', out)
+            if not (focus and cur and base):
+                continue
+            at = out.find('Activity #', focus.end())
+            at = out.find('AppWindowToken{%s' % focus.group(1), at)
+            orient = re.compile(r'mOrientation=(-?\d+)').search(out, at) if at >= 0 else None
+            if not orient:
+                continue
+            want = int(orient.group(1)) in LANDSCAPE
+            cw, ch = int(cur.group(1)), int(cur.group(2))
+            bw, bh = int(base.group(1)), int(base.group(2))
+            if want == (cw > ch):
+                continue
+            if not want:
+                size = (self.size, self.size)
+            elif bw == bh:
+                size = (self.size - 2, self.size)  # (natural orientation) and if that is
+            else:                                  # portrait as rotated, the other way round
+                size = (bh, bw)
+            with self.wm_lock:
+                if dead.is_set():
+                    break
+                log('display %dx%d for %s' % (size + ('landscape' if want else 'portrait',)))
+                adb('shell', 'wm', 'size', '%dx%d' % size)
+
     def stop(self, restore=True):
         """restore=False (an app switch) leaves the display's settings for
         the next session; True is returned then"""
@@ -509,7 +552,8 @@ class Device:
         # cleanup=true on the device restores power and stay-awake by itself
         kept = self.changed and not restore
         if self.changed and restore:
-            restore_display()  # if it fails, STATE stays and the idle loop retries
+            with self.wm_lock:
+                restore_display()  # if it fails, STATE stays and the idle loop retries
         self.changed = False
         return kept
 
@@ -1185,6 +1229,7 @@ class Service:
                 if not a.no_hw_keyboard:
                     dev.hw_keyboard()
                 dev.start_app(p['app'], restart=p['restart'])
+                threading.Thread(target=dev.follow_orientation, args=(stream.dead,), daemon=True).start()
                 if not a.keep_screen_on:
                     dev.display_power(False)
                 if not stream.ready.wait(15):
