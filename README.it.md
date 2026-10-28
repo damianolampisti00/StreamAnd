@@ -59,7 +59,7 @@ Descrivi le app in `~/.config/streamand/profiles.json` (parti da
 ```json
 {
   "miaapp": {"app": "com.example.app", "title": "La mia app",
-             "dpi": 200, "font_scale": 1.3, "restart": true, "keep_app": false,
+             "dpi": 272, "font_scale": 1.15, "restart": true, "keep_app": false,
              "audio": false, "notify": true}
 }
 ```

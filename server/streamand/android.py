@@ -1579,11 +1579,11 @@ def main(argv=None):
     ap.add_argument('--app', help='a single app (package name) instead of the profiles file')
     ap.add_argument('--title', default='Android')
     ap.add_argument('--size', type=int, default=720)
-    ap.add_argument('--dpi', type=int, default=200)  # a PIN pad fits whole on 720x720 at 200
+    ap.add_argument('--dpi', type=int, default=272)
     ap.add_argument('--fps', type=int, default=30)
     ap.add_argument('--bitrate', type=int, default=8000000)
     ap.add_argument('--quality', type=int, default=80)
-    ap.add_argument('--font-scale', type=float, default=1.3)
+    ap.add_argument('--font-scale', type=float, default=1.15)
     ap.add_argument('--no-immersive', action='store_true', help='keep the status bar')
     ap.add_argument('--no-hw-keyboard', action='store_true', help="keep Android's on-screen keyboard")
     ap.add_argument('--no-restart', action='store_true', help='do not force-stop the app on start')
