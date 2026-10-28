@@ -2,7 +2,8 @@
 /*
  * The app menu bar (see menubar.h). Laid out for a 720 px wide screen and
  * scaled for others: a dark bar with a soft shadow, the items side by side,
- * each an icon over its label.
+ * each an icon over its label. Also the list of apps (applist_*), drawn the
+ * same way.
  */
 #include "menubar.h"
 
@@ -255,12 +256,8 @@ static int item_at(int x, int y, float top)
     return x < 0 ? 0 : x >= g_n ? g_n - 1 : x;
 }
 
-void menubar_draw(void)
+static void begin_gl(void)
 {
-    float p = (float)position(), h = bar_h(), top = -h * (1 - p), cw, s = 60 * k;
-    int i;
-    if (p <= 0)
-        return;
     glViewport(0, 0, g_sw, g_sh);
     glUseProgram(g_prog);
     glUniform2f(u_scr, (float)g_sw, (float)g_sh);
@@ -271,7 +268,15 @@ void menubar_draw(void)
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glActiveTexture(GL_TEXTURE3);
     glBindTexture(GL_TEXTURE_2D, g_white);
+}
 
+void menubar_draw(void)
+{
+    float p = (float)position(), h = bar_h(), top = -h * (1 - p), cw, s = 60 * k;
+    int i;
+    if (p <= 0)
+        return;
+    begin_gl();
     rect(0, top + h, (float)g_sw, 4 * k, 0, 0, 0, 0.45f); /* shadow */
     rect(0, top + h + 4 * k, (float)g_sw, 4 * k, 0, 0, 0, 0.25f);
     rect(0, top + h + 8 * k, (float)g_sw, 4 * k, 0, 0, 0, 0.1f);
@@ -320,6 +325,165 @@ int menubar_touch(int type, int x, int y)
             menubar_close();
             return at;
         }
+    }
+    return MB_NOTHING;
+}
+
+/* ------------------------------------------------------------- app list */
+
+#define LIST_MAX 16
+
+static struct {
+    GLuint tex;
+    int tw, th;
+} g_row[LIST_MAX], g_title, g_cancel;
+static int g_rows, g_sel, g_list_open;
+static int g_ldown = MB_NOTHING; /* the row (or MB_CLOSED: Cancel) the finger went down on */
+static int g_lpressed = -1, g_dragging;
+static float g_scroll, g_down_y, g_down_scroll;
+
+static float head_h(void) { return 104 * k; }
+static float row_h(void) { return 92 * k; }
+
+static float max_scroll(void)
+{
+    float m = g_rows * row_h() - (g_sh - head_h());
+    return m > 0 ? m : 0;
+}
+
+static void set_label(FT_Face face, int px, const char *s, GLuint *tex, int *tw, int *th)
+{
+    if (*tex)
+        glDeleteTextures(1, tex);
+    *tex = 0;
+    if (!face)
+        return;
+    FT_Set_Pixel_Sizes(face, 0, px);
+    *tex = render_label(face, s, tw, th);
+}
+
+void applist_show(const char *title, const char *cancel, const char **items, int n, int sel)
+{
+    FT_Library lib = NULL;
+    FT_Face face = NULL;
+    int i;
+    if (n > LIST_MAX)
+        n = LIST_MAX;
+    if (FT_Init_FreeType(&lib) || FT_New_Face(lib, FONT, 0, &face))
+        face = NULL;
+    set_label(face, (int)(32 * k), title, &g_title.tex, &g_title.tw, &g_title.th);
+    set_label(face, (int)(28 * k), cancel, &g_cancel.tex, &g_cancel.tw, &g_cancel.th);
+    for (i = 0; i < g_rows; i++)
+        if (g_row[i].tex)
+            glDeleteTextures(1, &g_row[i].tex);
+    for (i = 0; i < n; i++) {
+        g_row[i].tex = 0;
+        set_label(face, (int)(30 * k), items[i], &g_row[i].tex, &g_row[i].tw, &g_row[i].th);
+    }
+    if (face)
+        FT_Done_Face(face);
+    if (lib)
+        FT_Done_FreeType(lib);
+    g_rows = n;
+    g_sel = sel;
+    g_scroll = 0;
+    if (sel >= 0) { /* the current app in view */
+        g_scroll = (sel + 1) * row_h() - (g_sh - head_h());
+        if (g_scroll < 0)
+            g_scroll = 0;
+        if (g_scroll > max_scroll())
+            g_scroll = max_scroll();
+    }
+    g_ldown = MB_NOTHING;
+    g_lpressed = -1;
+    g_list_open = 1;
+}
+
+void applist_hide(void)
+{
+    g_list_open = 0;
+    g_ldown = MB_NOTHING;
+    g_lpressed = -1;
+}
+
+int applist_shown(void) { return g_list_open; }
+
+static void label(GLuint tex, int tw, int th, float x, float y, float r, float g, float b)
+{
+    if (!tex)
+        return;
+    glBindTexture(GL_TEXTURE_2D, tex);
+    rect((float)(int)x, (float)(int)y, (float)tw, (float)th, r, g, b, 1);
+    glBindTexture(GL_TEXTURE_2D, g_white);
+}
+
+void applist_draw(void)
+{
+    float hh = head_h(), rh = row_h();
+    int i;
+    if (!g_list_open)
+        return;
+    begin_gl();
+    rect(0, 0, (float)g_sw, (float)g_sh, 0.07f, 0.08f, 0.106f, 1); /* the notices' background */
+    for (i = 0; i < g_rows; i++) {
+        float y = hh + i * rh - g_scroll;
+        if (y + rh < hh || y > g_sh)
+            continue;
+        if (i == g_lpressed)
+            rect(0, y, (float)g_sw, rh, 0.0f, 0.55f, 0.88f, 0.35f);
+        else if (i == g_sel)
+            rect(0, y, (float)g_sw, rh, 1, 1, 1, 0.06f);
+        if (i == g_sel)
+            rect(0, y, 6 * k, rh, 0.0f, 0.55f, 0.88f, 1);
+        rect(32 * k, y + rh - 1, g_sw - 64 * k, 1, 1, 1, 1, 0.09f);
+        label(g_row[i].tex, g_row[i].tw, g_row[i].th, 40 * k, y + (rh - g_row[i].th) / 2, 0.92f, 0.93f, 0.95f);
+    }
+    rect(0, 0, (float)g_sw, hh, 0.11f, 0.12f, 0.15f, 1); /* the header, over scrolled rows */
+    rect(0, hh, (float)g_sw, 3 * k, 0, 0, 0, 0.35f);
+    label(g_title.tex, g_title.tw, g_title.th, 32 * k, (hh - g_title.th) / 2, 0.95f, 0.95f, 0.97f);
+    label(g_cancel.tex, g_cancel.tw, g_cancel.th, g_sw - 32 * k - g_cancel.tw, (hh - g_cancel.th) / 2,
+          g_ldown == MB_CLOSED ? 0.6f : 0.35f, g_ldown == MB_CLOSED ? 0.85f : 0.7f, 1);
+    glDisable(GL_BLEND);
+}
+
+static int list_at(int x, int y)
+{
+    int i;
+    if (y < head_h())
+        return x > g_sw - 32 * k - g_cancel.tw - 40 * k ? MB_CLOSED : MB_NOTHING;
+    i = (int)((y - head_h() + g_scroll) / row_h());
+    return i < g_rows ? i : MB_NOTHING;
+}
+
+int applist_touch(int type, int x, int y)
+{
+    int at = list_at(x, y);
+    if (type == SCREEN_EVENT_MTOUCH_TOUCH) {
+        g_ldown = at;
+        g_lpressed = at >= 0 ? at : -1;
+        g_down_y = (float)y;
+        g_down_scroll = g_scroll;
+        g_dragging = 0;
+    } else if (type == SCREEN_EVENT_MTOUCH_MOVE) {
+        float d = y - g_down_y;
+        if (!g_dragging && (d > 16 * k || d < -16 * k) && g_ldown != MB_CLOSED) {
+            g_dragging = 1;
+            g_lpressed = -1;
+        }
+        if (g_dragging) {
+            g_scroll = g_down_scroll - d;
+            if (g_scroll > max_scroll())
+                g_scroll = max_scroll();
+            if (g_scroll < 0)
+                g_scroll = 0;
+        }
+    } else if (type == SCREEN_EVENT_MTOUCH_RELEASE) {
+        /* only a finger that went down while the list was shown counts */
+        int down = g_ldown;
+        g_ldown = MB_NOTHING;
+        g_lpressed = -1;
+        if (!g_dragging && down != MB_NOTHING && at == down)
+            return down;
     }
     return MB_NOTHING;
 }

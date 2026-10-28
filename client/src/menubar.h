@@ -24,4 +24,16 @@ void menubar_draw(void);
  * finger lifts over it, MB_CLOSED for a tap outside the bar, else MB_NOTHING */
 int menubar_touch(int type, int x, int y);
 
+/*
+ * The list of apps: dark, full screen, one row per app (the system's popup
+ * list is always light). A tap on a row picks it; the list scrolls with the
+ * finger; "Cancel" in the header closes it.
+ */
+void applist_show(const char *title, const char *cancel, const char **items, int n, int sel);
+void applist_hide(void);
+int applist_shown(void);
+void applist_draw(void);
+/* a touch while shown: the row tapped, MB_CLOSED for Cancel, else MB_NOTHING */
+int applist_touch(int type, int x, int y);
+
 #endif

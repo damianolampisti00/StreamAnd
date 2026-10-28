@@ -21,7 +21,9 @@
  * Alt included); Alt+Backspace = Android BACK, Alt+Space = bring the app back
  * to the front, Alt+A (or a swipe down from the top) = the menu bar
  * (menubar.c): select another of the server's apps, add one of the Android
- * device's apps, or remove one. Touch works on the whole picture.
+ * device's apps, or remove one. Touch works on the whole picture. The app
+ * starts on the list of the server's apps (LOBBY_ROUTE), not on the last
+ * one used; a notification's tap opens its own app directly.
  *
  * Settings: data/streamand.conf, written by pairing (net.h). The first
  * start, or a key the server refuses, opens the pairing dialog: the server's
@@ -73,6 +75,10 @@
 /* ---------------------------------------------------------------- shared */
 
 static char g_route[80] = "android";  /* ROUTE: "android" or "android:<profile>" */
+/* the server's lobby: no app started, just the list (the app starts there,
+ * not on the last app used, and offers the list at once: g_pick_app) */
+#define LOBBY_ROUTE "android:-"
+static volatile int g_pick_app;
 
 /* the server's app profiles (APPS, after HELLO), for the app list */
 #define MAX_APPS 16
@@ -262,6 +268,8 @@ static void parse_apps(const char *json)
         p = end + 1;
     }
     g_apps_n = n;
+    if (!strcmp(g_route, LOBBY_ROUTE) && !g_app_added[0])
+        g_pick_app = 1;
     pthread_mutex_unlock(&g_apps_m);
     logmsg("%d apps on the server, current %s\n", n, g_app_current);
 }
@@ -1216,6 +1224,7 @@ static void touch_at(int finger, int x, int y, int down)
 
 static void show_app_menu(void);
 static void menu_action(int item);
+static void choose_app(int i);
 
 /* KEY (sym as the phone produced it) and NAV to the Android app */
 static void android_key(int flags, int cap, int sym, int mods)
@@ -1223,6 +1232,15 @@ static void android_key(int flags, int cap, int sym, int mods)
     unsigned char m[8];
     if (!(flags & KEY_DOWN))
         return;
+    if (applist_shown()) { /* not for the app; Alt+Backspace closes the list */
+        if ((mods & KEYMOD_ALT) && cap == KEYCODE_BACKSPACE) {
+            applist_hide();
+            g_redraw = 1;
+            return;
+        }
+        if (!((mods & KEYMOD_ALT) && cap < 0x100 && (cap | 0x20) == 'a'))
+            return;
+    }
     if (mods & KEYMOD_ALT) {
         if (cap < 0x100 && (cap | 0x20) == 'a') { /* Alt+A: the list of apps */
             if (!(flags & KEY_REPEAT))
@@ -1283,6 +1301,21 @@ static void handle_screen_event(bps_event_t *ev)
         if (id != 0 && id != 1)
             break; /* two fingers: enough for a pinch */
         screen_get_event_property_iv(se, SCREEN_PROPERTY_SOURCE_POSITION, pos);
+        if (applist_shown() && !menubar_shown()) { /* the list of apps takes it all */
+            int r;
+            g_touch = g_touch2 = 0;
+            if (id != 0)
+                break;
+            r = applist_touch(type, pos[0], pos[1]);
+            g_redraw = 1;
+            if (r == MB_CLOSED)
+                applist_hide();
+            else if (r >= 0) {
+                applist_hide();
+                choose_app(r);
+            }
+            break;
+        }
         if (menubar_shown()) { /* the menu takes the touch, the app gets none */
             int r;
             g_touch = g_touch2 = 0;
@@ -1351,6 +1384,7 @@ static void apply_window(const char *why, int value)
     set_active(g_win_fullscreen && g_win_unlocked);
     if (!g_active) {
         menubar_hide();
+        applist_hide();
         update_cover();
     }
     logmsg("%s %d -> active %d\n", why, value, g_active);
@@ -1507,9 +1541,8 @@ static void start_service(void)
 }
 
 /* the lists behind the menu bar's items */
-enum { MENU_NONE, MENU_APPS, MENU_ADD, MENU_REMOVE };
+enum { MENU_NONE, MENU_ADD, MENU_REMOVE };
 static int g_menu_open;
-static void choose_app(int i);
 
 /* a tap only selects, Open confirms: the finger of the swipe that opened the
  * list lifts over its first row, and with "close on selection" that release
@@ -1581,7 +1614,9 @@ static void show_select_menu(void)
         show_alert(g_connected ? "There are no apps on the list yet." : "Not connected to the server yet.", "ok");
         return;
     }
-    show_list(MENU_APPS, "Select an app", items, n, sel, "Open");
+    applist_show("Select an app", "Cancel", items, n, sel);
+    g_touch = g_touch2 = 0;
+    g_redraw = 1;
 }
 
 /* the device's apps that are not on the list yet (they arrived: INSTALLED) */
@@ -1659,6 +1694,11 @@ static void menu_step(void)
         show_add_menu();
         return;
     }
+    if (g_pick_app && g_active && !menubar_shown() && !applist_shown()) {
+        g_pick_app = 0;
+        show_select_menu();
+        return;
+    }
     pthread_mutex_lock(&g_apps_m);
     if (g_app_added[0]) {
         snprintf(added, sizeof added, "%s", g_app_added);
@@ -1714,9 +1754,7 @@ static void handle_dialog_event(bps_event_t *ev)
         g_dialog = 0;
         if (i < 0)
             return;
-        if (kind == MENU_APPS)
-            choose_app(i);
-        else if (kind == MENU_ADD && i < g_inst_n) {
+        if (kind == MENU_ADD && i < g_inst_n) {
             send_msg(MSG_ADD_APP, (const unsigned char *)g_inst_pkg[i], strlen(g_inst_pkg[i]));
             logmsg("adding %s\n", g_inst_pkg[i]);
         } else if (kind == MENU_REMOVE && i < g_apps_n) {
@@ -1754,7 +1792,7 @@ static void pairing_step(void)
 {
     if (g_pair_state == 2 && !g_dialog) {
         g_pair_state = 0;
-        snprintf(g_route, sizeof g_route, g_conf.profile[0] ? "android:%s" : "android", g_conf.profile);
+        snprintf(g_route, sizeof g_route, LOBBY_ROUTE);
         g_paired = 1;
         start_service();
         show_alert(g_pair_msg, "paired");
@@ -1782,8 +1820,7 @@ int main(int argc, char **argv)
     rename("data/client.log", "data/client.log.1"); /* the last run's log survives a crash */
     g_log = fopen("data/client.log", "w");
     g_paired = read_config() == 0;
-    if (g_conf.profile[0])
-        snprintf(g_route, sizeof g_route, "android:%s", g_conf.profile);
+    snprintf(g_route, sizeof g_route, LOBBY_ROUTE);
     logmsg("StreamAnd client, %s, route %s\n", g_paired ? g_conf.host : "not paired", g_route);
     memset(&frame, 0, sizeof frame);
 
@@ -1914,6 +1951,7 @@ int main(int argc, char **argv)
             g_redraw = 1; /* the menu bar slides: every tick */
         if (g_active && (g_redraw || look != drawn_look)) {
             draw(&frame, have_frame);
+            applist_draw();
             menubar_draw();
             eglSwapBuffers(g_dpy, g_surf);
             g_redraw = 0;

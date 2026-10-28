@@ -102,6 +102,10 @@ HID_KEYBOARD = bytes.fromhex(
 KEYMAP = {0xF008: 67, 0xF00D: 66, 0xF0FF: 112, 0xF009: 61,  # DEL ENTER FORWARD_DEL TAB
           0xF051: 21, 0xF052: 19, 0xF053: 22, 0xF054: 20, 0xF01B: 111}  # arrows, ESCAPE
 NAV_BACK, NAV_HOME, NAV_APP = 1, 2, 3
+# ROUTE "android:-": the lobby on purpose (the phone app starts there and
+# offers the list), no app started
+LOBBY = '-'
+
 # Android's landscape requests (setRequestedOrientation): LANDSCAPE,
 # SENSOR_LANDSCAPE, REVERSE_LANDSCAPE, USER_LANDSCAPE. See follow_orientation.
 LANDSCAPE = (0, 6, 8, 11)
@@ -1273,6 +1277,8 @@ class Service:
         # the app's first message after ROUTE: QUIT when it was closed (then
         # the device session ends now), else INPUT at once (no real delay)
         self.reload_if_changed()
+        if name == LOBBY:
+            return self.lobby(c, early, None, manage)
         name = name or self.default
         p = self.profiles.get(name) if name else None
         if not p:
@@ -1308,11 +1314,11 @@ class Service:
         stream.send_to(c, proto.APPS, self.apps_message(name, manage))
 
     def lobby(self, c, early, name, manage):
-        """no app to show (none yet, or this one is gone): a message and the
-        list, and the phone's commands, until it switches app or goes away.
-        The phone keeps the connection (keepalives), so it does not retry
-        every few seconds."""
-        log('no apps yet' if not self.profiles else 'unknown profile %r' % name)
+        """no app to show (none yet, this one is gone, or name None: the
+        phone asked for the lobby): a message and the list, and the phone's
+        commands, until it switches app or goes away. The phone keeps the
+        connection (keepalives), so it does not retry every few seconds."""
+        log('no apps yet' if not self.profiles else 'unknown profile %r' % name if name else 'lobby')
         lock = threading.Lock()
 
         def send(typ, payload):
@@ -1321,8 +1327,8 @@ class Service:
         try:
             c.setblocking(True)
             with lock:
-                c.sendall(proto.notice_bytes('StreamAnd', text('no_profile', name) if self.profiles and name
-                                             else text('no_apps')))
+                c.sendall(proto.notice_bytes('StreamAnd', text('no_apps') if not self.profiles
+                                             else text('no_profile', name) if name else text('choose')))
             send(proto.APPS, self.apps_message('', manage))
             c.settimeout(PHONE_SILENCE)
             buf = early
