@@ -69,6 +69,8 @@
 #include <opus/opus.h> /* third_party/build_opus.sh: libopus 1.5.2, fixed point */
 #include "jpeglib.h"
 #include "files.h"
+#include "audio_jitter.h"
+#include "frame_parts.h"
 #include "menubar.h"
 #include "net.h"
 
@@ -177,6 +179,8 @@ static struct {
 #define CAP_COMPOSITE 4    /* ... and screen 5 (a row move plus several regions: scrolling) */
 #define CAP_ODD_MOVE 8     /* ... whose move may be by an odd number of rows */
 #define CAP_OPUS 16        /* AUDIO_OPUS (type 23) instead of PCM: ~150 kbit/s, not 1.5 Mbit/s */
+#define CAP_FRAME_PART 64   /* FRAME_PART (type 24): audio may pass between video chunks */
+#define MSG_FRAME_PART 24
 
 static OpusDecoder *g_opus;
 static opus_int16 g_opus_pcm[5760 * 2]; /* the longest Opus packet: 120 ms */
@@ -197,7 +201,34 @@ static struct {
     volatile double ratio_sum;
     volatile unsigned ratio_n;
     volatile double decode_ms;
+    volatile double audio_interval_sum_ms, audio_interval_max_ms;
+    volatile unsigned audio_intervals, audio_over40_ms;
 } st;
+
+static uint32_t audio_last_seq;
+static double audio_last_rx_ms;
+static int audio_seq_valid;
+
+static void audio_rx_note(uint32_t seq)
+{
+    double now = now_ms();
+    if (audio_seq_valid && seq == audio_last_seq + 1) {
+        double interval = now - audio_last_rx_ms;
+        /* Ignore long gaps: the server intentionally stops sending digital
+         * silence, so those are not evidence of a delayed audio packet. */
+        if (interval <= 250.0) {
+            st.audio_interval_sum_ms += interval;
+            st.audio_intervals++;
+            if (interval > st.audio_interval_max_ms)
+                st.audio_interval_max_ms = interval;
+            if (interval > 40.0)
+                st.audio_over40_ms++;
+        }
+    }
+    audio_last_seq = seq;
+    audio_last_rx_ms = now;
+    audio_seq_valid = 1;
+}
 
 static void ring_put(const unsigned char *p, size_t n)
 {
@@ -387,6 +418,7 @@ static void *net_thread(void *arg)
 {
     unsigned char *body = NULL;
     size_t cap = 0;
+    streamand_frame_parts frame_parts = {0};
     (void)arg;
     while (!g_quit) {
         int rc;
@@ -408,9 +440,11 @@ static void *net_thread(void *arg)
             continue;
         }
         g_connected = 1;
+        frame_parts.total = frame_parts.next = 0;
         {
             unsigned char caps[4];
-            put_u32(caps, CAP_REGIONS | CAP_HALF | CAP_COMPOSITE | CAP_ODD_MOVE | CAP_OPUS | CAP_FILES);
+            put_u32(caps, CAP_REGIONS | CAP_HALF | CAP_COMPOSITE | CAP_ODD_MOVE | CAP_OPUS | CAP_FILES |
+                    CAP_FRAME_PART);
             send_msg(MSG_CAPS, caps, 4); /* the server may send regions */
         }
         send_power();
@@ -423,6 +457,15 @@ static void *net_thread(void *arg)
             if (recv_msg(&type, &body, &cap, &blen, -1))
                 break;
             len = blen + 1; /* as on the wire: the type byte too */
+            const unsigned char *msg = body;
+            size_t msglen = blen;
+            if (type == MSG_FRAME_PART) {
+                int complete = streamand_frame_parts_add(&frame_parts, body, blen, &msg, &msglen);
+                if (complete <= 0)
+                    continue;
+                type = 2;
+                len = msglen + 1;
+            }
             switch (type) {
             case MSG_APPS: /* the server's profiles */
                 parse_apps((const char *)body);
@@ -441,6 +484,7 @@ static void *net_thread(void *arg)
                     size_t tl = len - 1 - 8 < sizeof g_title - 1 ? len - 1 - 8 : sizeof g_title - 1;
                     pthread_mutex_lock(&ring.m);
                     g_audio_rate = get_u32(body + 2);
+                    audio_seq_valid = 0;
                     pthread_cond_signal(&ring.c); /* the audio thread may be waiting for a rate */
                     pthread_mutex_unlock(&ring.m);
                     if (g_opus) /* a new stream: no history from the last one */
@@ -451,30 +495,30 @@ static void *net_thread(void *arg)
                 }
                 break;
             case 2: /* FRAME: ack at once, the newest one wins */
-                if (len - 1 > 9 && (!HAS_XY(body[4]) || len - 1 > 13)) {
+                if (msglen > 9 && (!HAS_XY(msg[4]) || msglen > 13)) {
                     unsigned char ack[4];
-                    size_t hl = HAS_XY(body[4]) ? 13 : 9; /* regions: + u16 x, u16 y */
-                    memcpy(ack, body, 4);
+                    size_t hl = HAS_XY(msg[4]) ? 13 : 9; /* regions: + u16 x, u16 y */
+                    memcpy(ack, msg, 4);
                     send_msg(11, ack, 4);
                     st.frames_rx++;
                     pthread_mutex_lock(&fbox.m);
                     /* a region waiting would be lost: wait for the decoder */
-                    while (fbox.full && (IS_REGION(fbox.screen) || IS_REGION(body[4])) && !g_quit)
+                    while (fbox.full && (IS_REGION(fbox.screen) || IS_REGION(msg[4])) && !g_quit)
                         pthread_cond_wait(&fbox.c, &fbox.m);
                     if (fbox.full)
                         st.frames_replaced++;
-                    if (fbox.cap < len) {
-                        fbox.cap = len * 2;
+                    if (fbox.cap < msglen + 1) {
+                        fbox.cap = (msglen + 1) * 2;
                         fbox.data = realloc(fbox.data, fbox.cap);
                     }
-                    fbox.len = len - 1 - hl;
-                    memcpy(fbox.data, body + hl, fbox.len);
-                    fbox.screen = body[4];
-                    fbox.fw = get_u16(body + 5);
-                    fbox.fh = get_u16(body + 7);
+                    fbox.len = msglen - hl;
+                    memcpy(fbox.data, msg + hl, fbox.len);
+                    fbox.screen = msg[4];
+                    fbox.fw = get_u16(msg + 5);
+                    fbox.fh = get_u16(msg + 7);
                     if (hl == 13) {
-                        fbox.rx = get_u16(body + 9);
-                        fbox.ry = get_u16(body + 11);
+                        fbox.rx = get_u16(msg + 9);
+                        fbox.ry = get_u16(msg + 11);
                     }
                     fbox.full = 1;
                     pthread_cond_broadcast(&fbox.c);
@@ -488,14 +532,17 @@ static void *net_thread(void *arg)
             case 3: /* AUDIO */
                 if (len - 1 >= 6) {
                     size_t n = get_u16(body + 4) * 4;
-                    if (n <= len - 1 - 6)
+                    if (n <= len - 1 - 6) {
+                        audio_rx_note(get_u32(body));
                         ring_put(body + 6, n);
+                    }
                     st.audio_pkts++;
                 }
                 break;
             case 23: /* AUDIO_OPUS: u32 seq, one packet at 48 kHz stereo */
                 if (len - 1 > 4) {
                     int err, n;
+                    audio_rx_note(get_u32(body));
                     if (!g_opus && !(g_opus = opus_decoder_create(48000, 2, &err)))
                         logmsg("opus decoder: %d\n", err);
                     if (g_opus) {
@@ -515,6 +562,7 @@ static void *net_thread(void *arg)
         if (!g_quit && g_active)
             sleep(1);
     }
+    streamand_frame_parts_free(&frame_parts);
     return NULL;
 }
 
@@ -594,9 +642,9 @@ static int route_changed(void)
 static void *audio_thread(void *arg)
 {
     snd_pcm_t *h = NULL;
-    int rate = 0, frag = 0, buffering = 1, target = 5, trim_at = 20;
+    int rate = 0, frag = 0, buffering = 1, target = 0, trim_at = 0;
     size_t n_in = 0, n_out;
-    double acc = 0, dry_since = 0, max_dev = 0.005;
+    double acc = 0, dry_since = 0, max_dev = 0.005, stable_since = 0;
     unsigned char *buf = NULL, *inb = NULL;
     (void)arg;
     while (!g_quit) {
@@ -630,6 +678,9 @@ static void *audio_thread(void *arg)
             if (!g_active)
                 continue;
             rate = g_audio_rate;
+            target = streamand_audio_target_base(g_remote_mode);
+            trim_at = target * 2;
+            stable_since = now_ms();
             if ((rc = audio_open(&h)) < 0) {
                 logmsg("audio open: %s\n", snd_strerror(rc));
                 h = NULL;
@@ -673,18 +724,27 @@ static void *audio_thread(void *arg)
          *  - hard trims at 10 fragments were still audible (~2/min);
          *  - 2% catch-up by dropping samples, switched on/off around a
          *    threshold, was audibly off-pitch (the ring sits right there).
-         * Now, as RetroArch does: the playback speed follows the ring level
-         * continuously, at most +-0.5% (inaudible), with linear
-         * interpolation, aiming at 5 fragments (107 ms; 10 over the internet). After running dry,
-         * silence until 3 fragments are queued; hard trim only past 20.
+         * Playback speed follows the ring level continuously, at most +-1%
+         * (inaudible), with linear interpolation. The target starts at 4
+         * fragments on LAN and 8 over the tunnel. Each underrun raises it by
+         * 2 (up to 10/16); after a clean minute it falls by one. This adapts
+         * to bursty links without making every connection pay maximum delay.
          */
         n_out = frag / 4;
-        /* Video with sound (a browser): lip sync matters more than a rare
-         * gap. With a 5-fragment target and +-0.5% the ring sat at 190-280 ms
-         * for long stretches: after each Wi-Fi burst it took tens of seconds
-         * to drain, and trims only came past 4 x target. */
-        target = g_remote_mode ? 8 : 4;
-        trim_at = target * 2;
+        /* A raised target also raises the rebuffer threshold after a gap. */
+        {
+            int base_target = streamand_audio_target_base(g_remote_mode);
+            double now = now_ms();
+            if (target < base_target) {
+                target = base_target;
+                trim_at = target * 2;
+            }
+            if (target > base_target && now - stable_since >= 60000) {
+                target = streamand_audio_target_decay(target, base_target);
+                trim_at = target * 2;
+                stable_since = now;
+            }
+        }
         max_dev = 0.01;
         pthread_mutex_lock(&ring.m);
         if (ring.fill > (size_t)frag * trim_at) {
@@ -694,7 +754,7 @@ static void *audio_thread(void *arg)
             ring.fill -= drop;
             st.trims++;
         }
-        if (buffering && ring.fill >= (size_t)frag * (target * 3 / 5)) {
+        if (buffering && ring.fill >= streamand_audio_prebuffer_bytes(frag, target)) {
             buffering = 0;
             acc = 0;
         }
@@ -757,8 +817,18 @@ static void *audio_thread(void *arg)
                 got = frag;
             memcpy(buf, inb, got);
             memset(buf + got, 0, frag - got);
-            if (!buffering && g_connected)
+            if (!buffering && g_connected) {
                 st.underruns++; /* counts gaps, not silent fragments */
+                {
+                    if (target < (g_remote_mode ? 16 : 10)) {
+                        target = streamand_audio_target_raise(target, g_remote_mode);
+                        trim_at = target * 2;
+                    }
+                    stable_since = now_ms();
+                    logmsg("audio underrun; buffering target now %d ms\n",
+                           target * frag * 1000 / (rate * 4));
+                }
+            }
             buffering = 1;
         }
 
@@ -2043,14 +2113,18 @@ int main(int argc, char **argv)
         if (now_ms() - t_stats >= 10000) {
             double s = (now_ms() - t_stats) / 1000;
             pthread_mutex_lock(&ring.m);
-            logmsg("rx %.1f/s shown %.1f/s replaced %u | decode %.2f ms | audio %.1f pkt/s ring %u B "
-                   "gaps %u trims %u speed %+.2f%%\n",
+            logmsg("rx %.1f/s shown %.1f/s replaced %u | decode %.2f ms | audio %.1f pkt/s "
+                   "interval %.1f/%.1f ms >40 %u ring %u B gaps %u trims %u speed %+.2f%%\n",
                    st.frames_rx / s, st.frames_shown / s, st.frames_replaced,
                    st.frames_decoded ? st.decode_ms / st.frames_decoded : 0, st.audio_pkts / s,
-                   (unsigned)ring.fill, st.underruns, st.trims, st.ratio_n ? (st.ratio_sum / st.ratio_n - 1) * 100 : 0.0);
+                   st.audio_intervals ? st.audio_interval_sum_ms / st.audio_intervals : 0,
+                   st.audio_interval_max_ms, st.audio_over40_ms, (unsigned)ring.fill,
+                   st.underruns, st.trims, st.ratio_n ? (st.ratio_sum / st.ratio_n - 1) * 100 : 0.0);
             pthread_mutex_unlock(&ring.m);
             st.frames_rx = st.frames_decoded = st.frames_shown = st.frames_replaced = st.audio_pkts = 0;
             st.underruns = st.trims = st.ratio_n = 0;
+            st.audio_interval_sum_ms = st.audio_interval_max_ms = 0;
+            st.audio_intervals = st.audio_over40_ms = 0;
             st.ratio_sum = 0;
             st.decode_ms = 0;
             t_stats = now_ms();

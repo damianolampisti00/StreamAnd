@@ -4,8 +4,8 @@
     "title": "Example",
     "dpi": 200,
     "font_scale": 1.3,
-    "restart": true,
-    "keep_app": false,
+    "restart": false,
+    "keep_app": true,
     "audio": false
   },
   "browser": {

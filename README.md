@@ -57,7 +57,7 @@ from `server/profiles.example.json`):
 ```json
 {
   "myapp": {"app": "com.example.app", "title": "My app",
-            "dpi": 272, "font_scale": 1.15, "restart": true, "keep_app": false,
+            "dpi": 272, "font_scale": 1.15, "restart": false, "keep_app": true,
             "audio": false, "notify": true}
 }
 ```
@@ -67,12 +67,12 @@ from `server/profiles.example.json`):
 | `app` | the Android package name (`adb shell pm list packages`) |
 | `title` | shown on the phone while starting |
 | `dpi`, `font_scale` | density and text size of the 720×720 picture |
-| `restart` | force-stop the app at the start, so it lays out for the new size |
-| `keep_app` | leave it running at the end (otherwise it is force-stopped, so it does not stay unlocked) |
+| `restart` | force-stop the app when starting a new session; normally leave `false` to resume an already open app |
+| `keep_app` | leave the app open when the idle session ends (default for newly added apps); `false` closes it so it cannot remain unlocked |
 | `audio` | stream its sound (mutes the device's own speaker during the session) |
 | `notify` | send its notifications to the phone's Hub |
 
-then `systemctl --user restart streamand-android`. Allow TCP port 3970 from your home network in your firewall. The first
+then `systemctl --user restart streamand-android`. A brief disconnect reuses the current session; after 300 seconds without a phone (`--idle`, configurable in `~/.config/streamand/env`), the server stops streaming. With `keep_app: true`, reconnecting starts a new stream on the app left open without force-stopping it. A longer timeout keeps scrcpy ready longer and uses more device resources. Allow TCP port 3970 from your home network in your firewall. The first
 profile is the default one. Other commands:
 
 | command | |
@@ -138,6 +138,28 @@ short: whoever has a paired phone can see and use the app on your Android
 device, so revoke a lost phone at once; notifications in the Hub can show
 private text on the lock screen (BlackBerry's notification settings decide);
 `adb` must never be reachable from the network.
+
+## Smoothness and audio
+
+App startup no longer waits for sndcpy to finish initializing: video and the
+first picture can start while audio setup runs in the background. If sndcpy
+briefly takes the foreground, StreamAnd brings the selected app back to front.
+For stuttering, client logs report every 10 seconds `rx/shown` and replaced
+frames (video pressure), decode time, audio packet arrival interval, ring fill
+(`ring`), `gaps` (audio buffer underruns), and `trims` (audio discarded to
+catch up). The interval's average, maximum, and count over 40 ms help separate
+network bursts from playback-side underruns. Rising `gaps`
+suggest an unstable link or insufficient throughput. Server logs also report
+`[audio tx]` lock wait and socket write time, which show when video sends delay
+audio packet writes. Updated clients receive large frames in 4 KB chunks, and
+the server gives waiting audio packets a turn between chunks. Try a steadier
+network or lower `--bitrate`/`--fps`. A growing `ring` with `trims` means the link is
+building latency; reduce video quality or improve the network. The client
+already adapts its audio buffer to jitter and adjusts playback speed gradually;
+a larger buffer would reduce underruns at the cost of audio/video latency.
+The buffer now grows by two QSA fragments after an underrun (up to 10 on LAN
+or 16 through the tunnel), then shrinks one fragment after each clean minute.
+The client log reports the resulting target when it has to rebuffer.
 
 ## Please read
 

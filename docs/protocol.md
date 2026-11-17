@@ -83,6 +83,7 @@ session and connection (`streamand stop-all`, `streamand revoke`).
 | 3 | AUDIO | `u32 seq` · `u16 frames` · PCM s16 stereo interleaved |
 | 4 | MODE | `u8 mode`: 1 = an Android app (the keyboard types text) |
 | 23 | AUDIO_OPUS | `u32 seq` · one Opus packet (20 ms, 48 kHz stereo) |
+| 24 | FRAME_PART | `u32 offset` · `u32 total` · bytes of one FRAME body |
 | 25 | CHALLENGE | see above |
 | 28 | PAIRED | see above |
 | 29 | NOTIFY | `u32 seq` · JSON, see below |
@@ -107,8 +108,12 @@ All pictures are baseline JPEG, 4:2:0.
   regions and shows the result once. With `CAP_ODD_MOVE`, `dy` may be odd
   (destination rows stay even; chroma moves by `dy / 2` rounded).
 
-A client that cannot apply a partial frame sends **REFRESH** and gets a whole
-one.
+A client that advertises `CAP_FRAME_PART` receives FRAME bodies larger than
+4096 bytes as ordered `FRAME_PART` messages. Audio and other messages may
+appear between parts; the client reassembles the body and ACKs once the whole
+FRAME is ready. The final part can be shorter. A client without this capability
+receives the original single FRAME message. A client that cannot apply a
+partial frame sends **REFRESH** and gets a whole one.
 
 ### Flow control
 
@@ -127,7 +132,7 @@ first FRAME is always whole.
 | 17 | ROUTE | route name, UTF-8 |
 | 18 | QUIT | none: the app was closed, end the device session now |
 | 19 | CLIPBOARD | the phone's clipboard, UTF-8, at most 4000 bytes |
-| 21 | CAPS | `u32 flags`: 1 `CAP_REGIONS`, 2 `CAP_HALF`, 4 `CAP_COMPOSITE`, 8 `CAP_ODD_MOVE`, 16 `CAP_OPUS`, 32 `CAP_FILES` |
+| 21 | CAPS | `u32 flags`: 1 `CAP_REGIONS`, 2 `CAP_HALF`, 4 `CAP_COMPOSITE`, 8 `CAP_ODD_MOVE`, 16 `CAP_OPUS`, 32 `CAP_FILES`, 64 `CAP_FRAME_PART` |
 | 22 | REFRESH | none: send a whole picture |
 | 24, 26, 27 | AUTH2, PROOF, PAIR | see above |
 | 30 | NOTIFY_ACK | `u32 seq`: the last notification the phone has |

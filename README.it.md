@@ -59,7 +59,7 @@ Descrivi le app in `~/.config/streamand/profiles.json` (parti da
 ```json
 {
   "miaapp": {"app": "com.example.app", "title": "La mia app",
-             "dpi": 272, "font_scale": 1.15, "restart": true, "keep_app": false,
+             "dpi": 272, "font_scale": 1.15, "restart": false, "keep_app": true,
              "audio": false, "notify": true}
 }
 ```
@@ -69,12 +69,12 @@ Descrivi le app in `~/.config/streamand/profiles.json` (parti da
 | `app` | il nome del pacchetto Android (`adb shell pm list packages`) |
 | `title` | mostrato sul telefono durante l'avvio |
 | `dpi`, `font_scale` | densità e dimensione del testo dell'immagine 720×720 |
-| `restart` | chiude l'app all'avvio, così si reimpagina per la nuova dimensione |
-| `keep_app` | la lascia aperta alla fine (altrimenti viene chiusa, così non resta sbloccata) |
+| `restart` | forza la chiusura all'avvio di una nuova sessione; di norma lascia `false` per riprendere l'app già aperta |
+| `keep_app` | lascia aperta l'app quando scade la sessione inattiva (default per le app aggiunte); `false` la chiude per non lasciarla sbloccata |
 | `audio` | trasmette il suo audio (durante la sessione l'altoparlante del dispositivo è muto) |
 | `notify` | manda le sue notifiche all'Hub del telefono |
 
-poi `systemctl --user restart streamand-android`. Apri la porta TCP 3970 alla rete di casa nel firewall. Il primo profilo è
+poi `systemctl --user restart streamand-android`. Una disconnessione breve riusa la sessione corrente; dopo 300 secondi senza telefono (valore `--idle`, configurabile in `~/.config/streamand/env`) il server ferma lo streaming. Con `keep_app: true`, alla riconnessione riapre lo stream sull'app rimasta attiva senza forzarne il riavvio. Un timeout più lungo tiene scrcpy pronto più a lungo, consumando risorse sul dispositivo. Apri la porta TCP 3970 alla rete di casa nel firewall. Il primo profilo è
 quello predefinito. Altri comandi:
 
 | comando | |
@@ -144,6 +144,29 @@ dispositivo Android, quindi revoca subito un telefono perso; le notifiche
 nell'Hub possono mostrare testo privato sulla schermata di blocco (decidono
 le impostazioni di notifica del BlackBerry); `adb` non deve mai essere
 raggiungibile dalla rete.
+
+## Fluidità e audio
+
+L'avvio dell'app non aspetta più che sndcpy abbia finito l'inizializzazione:
+video e prima immagine partono mentre l'audio si prepara in background. Quando
+sndcpy apre la propria schermata, StreamAnd riporta l'app selezionata in primo
+piano. In caso di scatti, i log del client mostrano ogni 10 secondi `rx/shown`
+e fotogrammi sostituiti (pressione video), tempo di decode, intervallo di
+arrivo dei pacchetti audio, riempimento audio (`ring`), `gaps` (buffer audio
+svuotato) e `trims` (audio scartato per recuperare ritardo). Media, massimo e
+conteggio oltre 40 ms aiutano a distinguere raffiche di rete da underrun in
+riproduzione. Il server aggiunge `[audio tx]` con l'attesa per il lock condiviso
+video/audio e il tempo di scrittura del socket: valori alti aiutano a capire se
+i frame video stanno ritardando i pacchetti audio in uscita. I client aggiornati
+ricevono i frame grandi in blocchi da 4 KB e il server dà precedenza ai pacchetti
+audio in attesa tra un blocco e l'altro. Se aumentano `gaps`, provare prima una
+rete più stabile o ridurre `--bitrate`/`--fps`; se cresce `ring` insieme a
+`trims`, il collegamento è in ritardo e va ridotta la qualità video o migliorata
+la rete. Il buffer si adatta già al jitter e corregge gradualmente la velocità
+audio. Il target cresce di due frammenti QSA dopo un underrun (fino a 10 in
+LAN o 16 attraverso il tunnel) e cala di un frammento per ogni minuto senza
+interruzioni; il log mostra il target quando il client deve riempire di nuovo
+il buffer.
 
 ## Da leggere
 

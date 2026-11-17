@@ -40,6 +40,7 @@ def test_add_remove():
     assert apps.add('com.revolut.revolut', 'Revolut') == 'revolut'  # once per package
     assert apps.add('org.other', 'Revolut') == 'revolut-2'
     profiles, default = load_profiles(args())
-    assert default == 'revolut' and profiles['revolut']['notify'] and not profiles['revolut']['keep_app']
+    assert default == 'revolut' and profiles['revolut']['notify'] and profiles['revolut']['keep_app']
+    assert not profiles['revolut']['restart']
     assert apps.remove('revolut') and not apps.remove('revolut')
     assert list(apps.load()) == ['revolut-2']

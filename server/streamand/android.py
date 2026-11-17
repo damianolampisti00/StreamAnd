@@ -120,6 +120,9 @@ CAP_HALF = 2     # FRAME screen 4 (a region at half size, scaled up by the phone
 CAP_COMPOSITE = 4  # FRAME screen 5 (a row move plus several regions) too
 CAP_ODD_MOVE = 8   # ... with an odd dy (before: even only)
 CAP_OPUS = 16      # AUDIO_OPUS instead of PCM AUDIO
+CAP_FRAME_PART = 64  # interleave audio between chunks of large FRAME messages
+FRAME_PART = 24
+FRAME_PART_SIZE = 4096  # ~22 ms at 1.5 Mbit/s, so audio need not queue behind a full JPEG
 AUDIO_OPUS = 23    # server -> client: u32 seq, one Opus packet (20 ms, 48 kHz stereo)
 # PCM is 1.5 Mbit/s; Opus at these rates ~150 / ~120 kbit/s, <0.5 ms to
 # encode a packet on the server. Through the tunnel (mobile data) less.
@@ -571,8 +574,15 @@ class AudioCapture:
     def __init__(self):
         self.sock = self.port = None
         self.first = b''
+        self.lock = threading.Lock()
 
     def start(self):
+        # Serialize startup with stop(): audio setup can now run in the
+        # background while video reaches the phone.
+        with self.lock:
+            return self._start()
+
+    def _start(self):
         restore_volume()  # left over by a crashed run
         if SNDCPY not in adb('shell', 'pm', 'path', SNDCPY).stdout:
             if not os.path.exists(SNDCPY_APK):
@@ -616,18 +626,20 @@ class AudioCapture:
             buf = buf[AUDIO_CHUNK:]
 
     def stop(self):
-        if self.sock:
-            try:
-                self.sock.close()
-            except OSError:
-                pass
-        if self.port:
-            adb('forward', '--remove', 'tcp:%d' % self.port)
-        adb('shell', 'am', 'force-stop', SNDCPY)
-        # the app may stay open (keep_app): pause whatever it plays before
-        # the speaker gets its volume back
-        adb('shell', 'input', 'keyevent', '127')  # KEYCODE_MEDIA_PAUSE
-        restore_volume()
+        with self.lock:
+            if self.sock:
+                try:
+                    self.sock.close()
+                except OSError:
+                    pass
+                self.sock = None
+            if self.port:
+                adb('forward', '--remove', 'tcp:%d' % self.port)
+                self.port = None
+            adb('shell', 'am', 'force-stop', SNDCPY)
+            # The app may stay open: pause audio before restoring speaker volume.
+            adb('shell', 'input', 'keyevent', '127')  # KEYCODE_MEDIA_PAUSE
+            restore_volume()
 
 
 class Stream:
@@ -635,6 +647,10 @@ class Stream:
         self.dev, self.app, self.title, self.quality = dev, app, title, quality
         self.audio = audio
         self.send_lock = threading.Lock()  # FRAMEs and AUDIO share the phone's socket
+        self.audio_priority = threading.Condition()
+        self.audio_waiters = 0
+        self.audio_tx_lock = threading.Lock()
+        self.audio_tx = [0, 0.0, 0.0, 0.0, 0.0]  # packets, wait total/max, send total/max
         self.cv = threading.Condition()
         self.frame = None        # latest published av.VideoFrame
         self.gen = 0             # bumps when the picture changes
@@ -811,7 +827,7 @@ class Stream:
                         move, boxes = m, after or []
             if move or (caps & CAP_COMPOSITE and not video and not force and boxes != 'full' and
                         boxes and len(boxes) > 1):
-                self.send_composite(c, f, y, gen, seq, ref, move, boxes, t0)
+                self.send_composite(c, f, y, gen, seq, ref, move, boxes, t0, caps)
                 continue
             box = boxes if boxes in (None, 'full') else functools.reduce(union, boxes)
             if force and box != 'full':
@@ -851,7 +867,7 @@ class Stream:
             img.save(out, 'JPEG', quality=quality)  # Pillow: 4:2:0 baseline
             jpg = out.getvalue()
             t1 = time.monotonic()
-            if self.send_to(c, 2, head + jpg):
+            if self.send_frame(c, head + jpg, caps):
                 with self.cv:
                     if self.client is c:
                         self.sent_gen = gen
@@ -864,7 +880,21 @@ class Stream:
                         self.watch_video(t0, box, f.width, f.height)
             self.stats(t1 - t0, len(jpg), img.size[0] * img.size[1] / (f.width * f.height))
 
-    def send_composite(self, c, f, y, gen, seq, ref, move, boxes, t0):
+    def send_frame(self, c, payload, caps):
+        """Send short chunks so audio packets can pass large JPEGs on TCP."""
+        if not caps & CAP_FRAME_PART or len(payload) <= FRAME_PART_SIZE:
+            return self.send_to(c, 2, payload)
+        total = len(payload)
+        for offset in range(0, total, FRAME_PART_SIZE):
+            with self.audio_priority:
+                while self.audio_waiters:
+                    self.audio_priority.wait()
+            chunk = payload[offset:offset + FRAME_PART_SIZE]
+            if not self.send_to(c, FRAME_PART, struct.pack('<II', offset, total) + chunk):
+                return False
+        return True
+
+    def send_composite(self, c, f, y, gen, seq, ref, move, boxes, t0, caps):
         """FRAME screen 5: an optional row move (a scroll) and several regions,
         applied by the phone in one go"""
         W, H = f.width, f.height
@@ -884,7 +914,7 @@ class Stream:
         # move: source rows d0 - dy .. d1 - dy go dy rows down (up if negative)
         head = struct.pack('<IBHHhHHB', seq, 5, W, H, dy, d0 - dy, d1 - dy, len(parts))
         t1 = time.monotonic()
-        if self.send_to(c, 2, head + b''.join(parts)):
+        if self.send_frame(c, head + b''.join(parts), caps):
             with self.cv:
                 if self.client is c:
                     self.sent_gen = gen
@@ -943,6 +973,7 @@ class Stream:
         """device audio -> AUDIO (PCM) or AUDIO_OPUS messages while a phone
         is attached"""
         seq, silent_since, enc, enc_rate = 0, None, None, 0
+        stats_at = time.monotonic() + 10
         try:
             for chunk in cap.chunks():
                 if self.dead.is_set():
@@ -970,19 +1001,47 @@ class Stream:
                 else:
                     self.send_to(c, 3, struct.pack('<IH', seq, len(chunk) // 4) + chunk)
                 seq += 1
+                now = time.monotonic()
+                if now >= stats_at:
+                    with self.audio_tx_lock:
+                        n, wait, wait_max, tx, tx_max = self.audio_tx
+                        self.audio_tx = [0, 0.0, 0.0, 0.0, 0.0]
+                    if n:
+                        log('[audio tx] %d packets, lock wait %.2f/%.1f ms avg/max, send %.2f/%.1f ms avg/max' % (
+                            n, wait * 1000 / n, wait_max * 1000, tx * 1000 / n, tx_max * 1000))
+                    stats_at = now + 10
         except (EOFError, OSError) as e:
             if not self.dead.is_set():
                 log('audio ended:', type(e).__name__, e)
 
     def send_to(self, c, typ, payload):
+        waiting = time.monotonic()
+        audio = typ in (3, AUDIO_OPUS)
+        if audio:
+            with self.audio_priority:
+                self.audio_waiters += 1
         try:
             with self.send_lock:
+                locked = time.monotonic()
                 c.sendall(struct.pack('<IB', len(payload) + 1, typ) + payload)
+            sent = time.monotonic()
+            if audio:
+                with self.audio_tx_lock:
+                    self.audio_tx[0] += 1
+                    self.audio_tx[1] += locked - waiting
+                    self.audio_tx[2] = max(self.audio_tx[2], locked - waiting)
+                    self.audio_tx[3] += sent - locked
+                    self.audio_tx[4] = max(self.audio_tx[4], sent - locked)
             return True
         except OSError as e:
             log('[net] send:', e)
             self.drop(c)
             return False
+        finally:
+            if audio:
+                with self.audio_priority:
+                    self.audio_waiters -= 1
+                    self.audio_priority.notify_all()
 
     def send_phone(self, typ, payload):
         """to the phone attached now, if any"""
@@ -1231,18 +1290,36 @@ class Service:
                 threading.Thread(target=stream.send_loop, daemon=True).start()
                 threading.Thread(target=stream.files.watch, args=(stream.dead, stream.wants_files),
                                  daemon=True).start()
-                if p['audio']:  # before the app: sndcpy's activity flashes by in front
-                    audio = AudioCapture()
-                    try:
-                        audio.start()
-                        threading.Thread(target=stream.audio_loop, args=(audio,), daemon=True).start()
-                    except Exception as e:
-                        log('no audio:', e)
-                        audio.stop()
-                        audio = None
                 if not a.no_hw_keyboard:
                     dev.hw_keyboard()
+                # Launch the app before sndcpy setup. Audio startup can take
+                # seconds (first install / Android media projection); keep it
+                # off the time-to-first-picture path.
                 dev.start_app(p['app'], restart=p['restart'])
+                if p['audio']:
+                    audio = AudioCapture()
+                    self.audio = audio  # _stop() will wait for an in-flight start()
+                    def start_audio():
+                        try:
+                            audio.start()
+                        except Exception as e:
+                            log('no audio:', e)
+                            audio.stop()
+                            with self.lock:
+                                if not stream.dead.is_set():
+                                    dev.start_app(p['app'])
+                            return
+                        # Serialize the foreground handoff with session stop:
+                        # otherwise a late sndcpy startup could reopen the app
+                        # after the phone had already disconnected.
+                        with self.lock:
+                            if stream.dead.is_set():
+                                audio.stop()
+                                return
+                            # sndcpy briefly takes the foreground on Android.
+                            dev.start_app(p['app'])
+                            threading.Thread(target=stream.audio_loop, args=(audio,), daemon=True).start()
+                    threading.Thread(target=start_audio, daemon=True).start()
                 threading.Thread(target=dev.follow_orientation, args=(stream.dead,), daemon=True).start()
                 if not a.keep_screen_on:
                     dev.display_power(False)
@@ -1636,7 +1713,7 @@ def main(argv=None):
     ap.add_argument('--apps', default=PROFILES, help='profiles file (default %(default)s)')
     ap.add_argument('--default', help='profile for ROUTE "android" (default: the first one)')
     ap.add_argument('--serial', help='the Android device to use (adb devices); needed with more than one')
-    ap.add_argument('--idle', type=int, default=120, help='stop the session after this long without a phone (0: never)')
+    ap.add_argument('--idle', type=int, default=300, help='stop the session after this long without a phone (0: never)')
     ap.add_argument('--app', help='a single app (package name) instead of the profiles file')
     ap.add_argument('--title', default='Android')
     ap.add_argument('--size', type=int, default=720)

@@ -22,7 +22,7 @@ INSTALL=0
 DESC=$HERE/bar/bar-descriptor.xml
 ver=$(sed -n 's:.*<versionNumber>\([^<]*\)</versionNumber>.*:\1:p' "$DESC")
 # buildId: the number of commits, so every commit installs as an update
-build=$(git -C "$HERE" rev-list --count HEAD 2>/dev/null || echo 0)
+build=${BUILD_ID:-$(git -C "$HERE" rev-list --count HEAD 2>/dev/null || echo 0)}
 
 STAGE=$OUT/stage
 rm -rf "$STAGE" && mkdir -p "$STAGE/assets"

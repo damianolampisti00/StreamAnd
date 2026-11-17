@@ -15,9 +15,9 @@ import time
 from .config import DEPS, PROFILES, log
 
 LIST_JAR = '/data/local/tmp/streamand-list.jar'
-# for a new profile: notifications and sound on; the app restarts at the
-# session's size and is closed at the end, so it never stays unlocked
-NEW_PROFILE = {'dpi': 272, 'font_scale': 1.15, 'restart': True, 'keep_app': False, 'audio': True, 'notify': True}
+# Keep the app's process and task between sessions so reconnects do not
+# relaunch it. Users can opt into a clean restart or closing it in profiles.json.
+NEW_PROFILE = {'dpi': 272, 'font_scale': 1.15, 'restart': False, 'keep_app': True, 'audio': True, 'notify': True}
 _cache = {'at': 0.0, 'apps': None}
 _lock = threading.Lock()
 

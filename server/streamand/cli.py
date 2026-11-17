@@ -119,7 +119,9 @@ def cmd_apps(argv):
     p.add_argument('--title')
     p.add_argument('--no-audio', action='store_true')
     p.add_argument('--no-notify', action='store_true')
-    p.add_argument('--keep', action='store_true', help='leave the app open when the session ends')
+    p.add_argument('--close-after', action='store_true', help='close the app when its idle session ends')
+    p.add_argument('--restart', action='store_true', help='force-stop the app when starting a new session')
+    p.add_argument('--keep', action='store_true', help=argparse.SUPPRESS)  # old spelling; now the default
     p = sub.add_parser('remove')
     p.add_argument('profile')
     a = ap.parse_args(argv)
@@ -137,7 +139,7 @@ def cmd_apps(argv):
         if not match and not a.title:
             sys.exit('%s is not on the device' % a.package)
         name = apps.add(a.package, a.title or match[0]['title'], audio=not a.no_audio,
-                        notify=not a.no_notify, keep_app=a.keep, restart=not a.keep)
+                        notify=not a.no_notify, keep_app=not a.close_after, restart=a.restart)
         print('Profile "%s" for %s.' % (name, a.package))
         return
     have = {p['app']: n for n, p in apps.load().items()}
