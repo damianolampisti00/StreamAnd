@@ -82,6 +82,7 @@ session and connection (`streamand stop-all`, `streamand revoke`).
 | 2 | FRAME | `u32 seq` · `u8 screen` · `u16 W` · `u16 H` · then by screen, see below |
 | 3 | AUDIO | `u32 seq` · `u16 frames` · PCM s16 stereo interleaved |
 | 4 | MODE | `u8 mode`: 1 = an Android app (the keyboard types text) |
+| 19 | CLIPBOARD | the Android device's clipboard, UTF-8, at most 4000 bytes |
 | 23 | AUDIO_OPUS | `u32 seq` · one Opus packet (20 ms, 48 kHz stereo) |
 | 24 | FRAME_PART | `u32 offset` · `u32 total` · bytes of one FRAME body |
 | 25 | CHALLENGE | see above |
@@ -107,6 +108,10 @@ All pictures are baseline JPEG, 4:2:0.
   moves rows `y0..y1` of the picture by `dy` (down if positive), pastes the
   regions and shows the result once. With `CAP_ODD_MOVE`, `dy` may be odd
   (destination rows stay even; chroma moves by `dy / 2` rounded).
+- **6** (`CAP_H264`): one H.264 Annex-B access unit (`u32 seq` · `u8 6` ·
+  `u16 W` · `u16 H` · Annex-B bytes). SPS/PPS precedes each IDR; the server
+  forwards packets from `scrcpy-server` without transcoding. Large AUs use
+  `FRAME_PART` when `CAP_FRAME_PART` is also advertised.
 
 A client that advertises `CAP_FRAME_PART` receives FRAME bodies larger than
 4096 bytes as ordered `FRAME_PART` messages. Audio and other messages may
@@ -132,7 +137,7 @@ first FRAME is always whole.
 | 17 | ROUTE | route name, UTF-8 |
 | 18 | QUIT | none: the app was closed, end the device session now |
 | 19 | CLIPBOARD | the phone's clipboard, UTF-8, at most 4000 bytes |
-| 21 | CAPS | `u32 flags`: 1 `CAP_REGIONS`, 2 `CAP_HALF`, 4 `CAP_COMPOSITE`, 8 `CAP_ODD_MOVE`, 16 `CAP_OPUS`, 32 `CAP_FILES`, 64 `CAP_FRAME_PART` |
+| 21 | CAPS | `u32 flags`: 1 `CAP_REGIONS`, 2 `CAP_HALF`, 4 `CAP_COMPOSITE`, 8 `CAP_ODD_MOVE`, 16 `CAP_OPUS`, 32 `CAP_FILES`, 64 `CAP_FRAME_PART`, 128 `CAP_H264` |
 | 22 | REFRESH | none: send a whole picture |
 | 24, 26, 27 | AUTH2, PROOF, PAIR | see above |
 | 30 | NOTIFY_ACK | `u32 seq`: the last notification the phone has |

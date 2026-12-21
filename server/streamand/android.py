@@ -29,6 +29,8 @@ Protocol: docs/protocol.md.
 Test without the hub: --listen 3980 (plain TCP on 127.0.0.1, no AUTH).
 """
 import argparse
+import collections
+from fractions import Fraction
 import functools
 import io
 import json
@@ -46,7 +48,7 @@ import time
 import av
 from PIL import Image, ImageChops, ImageStat
 
-from . import apps, files, notify, proto
+from . import apps, files, notify, proto, qos
 from .config import ANDROID_SOCK, DEPS, DEVICE_STATE, PROFILES, VOLUME_STATE, log, text
 
 # scrcpy-server must be exactly this version: its protocol is internal and
@@ -57,6 +59,7 @@ SCRCPY_SERVER = os.environ.get('STREAMAND_SCRCPY_SERVER') or os.path.join(DEPS, 
 DEVICE_JAR = '/data/local/tmp/streamand-scrcpy-server.jar'
 
 CREDITS = 4  # FRAMEs in flight without ACK
+CREDITS_H264 = 12  # H.264 AUs in flight without ACK (60 fps x 200 ms jitter tolerance)
 PHONE_SILENCE = 10  # s without any message: the phone is gone (keepalive every 2 s)
 
 # per-profile keys and their defaults (the command line fills in the rest)
@@ -112,7 +115,10 @@ LANDSCAPE = (0, 6, 8, 11)
 
 PINCH_FINGERS = (0x5A00, 0x5A01)  # scrcpy pointer ids of the two pinch fingers (the phone's is -2)
 QUIT = 18  # client -> server: the app was closed, end the device session
-CLIPBOARD = 19  # client -> server: the phone's clipboard text (UTF-8)
+CLIPBOARD = 19  # client <-> server: clipboard text (UTF-8)
+CLIPBOARD_MAX = 4000
+DEVICE_MSG_CLIPBOARD, DEVICE_MSG_ACK_CLIPBOARD, DEVICE_MSG_UHID_OUTPUT = 0, 1, 2
+DEVICE_MSG_MAX_CLIPBOARD = 1 << 18
 CAPS = 21       # client -> server: u32 flags
 REFRESH = 22    # client -> server: a partial frame did not apply, send a whole one
 CAP_REGIONS = 1  # FRAME screen 3 (a region pasted on the picture) is understood
@@ -121,8 +127,12 @@ CAP_COMPOSITE = 4  # FRAME screen 5 (a row move plus several regions) too
 CAP_ODD_MOVE = 8   # ... with an odd dy (before: even only)
 CAP_OPUS = 16      # AUDIO_OPUS instead of PCM AUDIO
 CAP_FRAME_PART = 64  # interleave audio between chunks of large FRAME messages
+CAP_H264 = 128       # FRAME screen 6: one H.264 Annex-B access unit
 FRAME_PART = 24
 FRAME_PART_SIZE = 4096  # ~22 ms at 1.5 Mbit/s, so audio need not queue behind a full JPEG
+H264_GOP_MAX = 150
+H264_OUT_DROP_AT = 24
+H264_SEED_MAX = 45
 AUDIO_OPUS = 23    # server -> client: u32 seq, one Opus packet (20 ms, 48 kHz stereo)
 # PCM is 1.5 Mbit/s; Opus at these rates ~150 / ~120 kbit/s, <0.5 ms to
 # encode a packet on the server. Through the tunnel (mobile data) less.
@@ -333,6 +343,7 @@ class Device:
         self.wm_lock = threading.Lock()  # follow_orientation vs restoring the display
         self.w = self.h = 0
         self.changed = False
+        self.on_clipboard = None
 
     def setup_display(self):
         """square size, density, text size, no status bar (Android 10 still
@@ -379,8 +390,9 @@ class Device:
         self.proc = subprocess.Popen(
             [ADB] + (['-s', SERIAL] if SERIAL else []) + ['shell', 'CLASSPATH=' + DEVICE_JAR, 'app_process', '/', 'com.genymobile.scrcpy.Server',
              SCRCPY_VERSION, 'scid=%08x' % scid, 'log_level=info', 'audio=false', 'tunnel_forward=true',
-             'control=true', 'video_codec=h264', 'max_fps=%d' % self.fps, 'video_bit_rate=%d' % self.bitrate,
-             'stay_awake=true', 'power_on=true', 'cleanup=true', 'clipboard_autosync=false'],
+             'control=true', 'video_codec=h264', 'video_codec_options=i-frame-interval=2,priority=0',
+             'max_fps=%d' % self.fps, 'video_bit_rate=%d' % self.bitrate,
+             'stay_awake=true', 'power_on=true', 'cleanup=true', 'clipboard_autosync=true'],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         threading.Thread(target=self._pipe_log, daemon=True).start()
 
@@ -408,7 +420,7 @@ class Device:
         if codec != b'h264':
             raise RuntimeError('unexpected codec %r' % codec)
         log('device', name)
-        threading.Thread(target=self._drain_ctrl, daemon=True).start()
+        threading.Thread(target=self._read_ctrl, daemon=True).start()
 
     def _pipe_log(self):
         for line in self.proc.stdout:
@@ -416,12 +428,21 @@ class Device:
             if line:
                 log('[scrcpy]', line)
 
-    def _drain_ctrl(self):
-        # device messages (clipboard, acks, uhid): not used, but must be read
+    def _read_ctrl(self):
+        # device messages: clipboard sync, clipboard acks, uhid output
         try:
-            while self.ctrl.recv(4096):
+            while True:
+                msg = read_device_message(lambda n: read_exact(self.ctrl, n))
+                if msg[0] == 'clipboard' and self.on_clipboard:
+                    self.on_clipboard(msg[1])
+        except ValueError as e:
+            log('device message:', e)
+            try:
+                while self.ctrl.recv(4096):
+                    pass
+            except OSError:
                 pass
-        except OSError:
+        except (EOFError, OSError):
             pass
 
     def packets(self):
@@ -576,30 +597,35 @@ class AudioCapture:
         self.first = b''
         self.lock = threading.Lock()
 
-    def start(self):
+    def start(self, quick=False):
         # Serialize startup with stop(): audio setup can now run in the
         # background while video reaches the phone.
         with self.lock:
-            return self._start()
+            return self._start(quick=quick)
 
-    def _start(self):
-        restore_volume()  # left over by a crashed run
-        if SNDCPY not in adb('shell', 'pm', 'path', SNDCPY).stdout:
-            if not os.path.exists(SNDCPY_APK):
-                raise RuntimeError('sndcpy is not installed and %s is missing' % SNDCPY_APK)
-            r = adb('install', '-g', SNDCPY_APK, timeout=120)
-            log('installing sndcpy:', (r.stdout + r.stderr).strip().splitlines()[-1:])
-        r = adb('shell', 'media', 'volume', '--stream', '3', '--get')
-        vol = r.stdout.rsplit('volume is ', 1)[-1].split(' ', 1)[0]
-        if vol.isdigit():
-            save_state(VOLUME_STATE, {'volume': int(vol), 'serial': SERIAL})
-            adb('shell', 'media', 'volume', '--stream', '3', '--set', '0')
-        adb('shell', 'appops', 'set', SNDCPY, 'PROJECT_MEDIA', 'allow')  # no consent dialog
+    def restart(self):
+        return self.start(quick=True)
+
+    def _start(self, quick=False):
+        if not quick:
+            restore_volume()  # left over by a crashed run
+            if SNDCPY not in adb('shell', 'pm', 'path', SNDCPY).stdout:
+                if not os.path.exists(SNDCPY_APK):
+                    raise RuntimeError('sndcpy is not installed and %s is missing' % SNDCPY_APK)
+                r = adb('install', '-g', SNDCPY_APK, timeout=120)
+                log('installing sndcpy:', (r.stdout + r.stderr).strip().splitlines()[-1:])
+            r = adb('shell', 'media', 'volume', '--stream', '3', '--get')
+            vol = r.stdout.rsplit('volume is ', 1)[-1].split(' ', 1)[0]
+            if vol.isdigit():
+                save_state(VOLUME_STATE, {'volume': int(vol), 'serial': SERIAL})
+                adb('shell', 'media', 'volume', '--stream', '3', '--set', '0')
+            adb('shell', 'appops', 'set', SNDCPY, 'PROJECT_MEDIA', 'allow')  # no consent dialog
+            adb('shell', 'dumpsys', 'deviceidle', 'whitelist', '+' + SNDCPY)  # avoid Doze/EMUI kills
         with socket.socket() as t:
             t.bind(('127.0.0.1', 0))
             self.port = t.getsockname()[1]
-        adb('forward', 'tcp:%d' % self.port, 'localabstract:sndcpy')
-        adb('shell', 'am', 'start', SNDCPY + '/.MainActivity')
+        adb('forward', 'tcp:%d' % self.port, 'localabstract:sndcpy', timeout=10)
+        adb('shell', 'am', 'start', SNDCPY + '/.MainActivity', timeout=10)
         end = time.time() + 10
         while True:  # adb accepts at once; data says sndcpy is really there
             s = socket.create_connection(('127.0.0.1', self.port))
@@ -625,7 +651,7 @@ class AudioCapture:
             yield buf[:AUDIO_CHUNK]
             buf = buf[AUDIO_CHUNK:]
 
-    def stop(self):
+    def stop(self, restore_vol=True):
         with self.lock:
             if self.sock:
                 try:
@@ -636,16 +662,29 @@ class AudioCapture:
             if self.port:
                 adb('forward', '--remove', 'tcp:%d' % self.port)
                 self.port = None
-            adb('shell', 'am', 'force-stop', SNDCPY)
-            # The app may stay open: pause audio before restoring speaker volume.
-            adb('shell', 'input', 'keyevent', '127')  # KEYCODE_MEDIA_PAUSE
-            restore_volume()
+            adb('shell', 'am', 'force-stop', SNDCPY, timeout=30 if restore_vol else 5)
+            if restore_vol:
+                # The app may stay open: pause audio before restoring speaker volume.
+                adb('shell', 'input', 'keyevent', '127')  # KEYCODE_MEDIA_PAUSE
+                restore_volume()
 
 
 class Stream:
-    def __init__(self, dev, app, title, quality, audio=False):
+    def __init__(self, dev, app, title, quality, audio=False, max_fps=30, allow_h264=True):
         self.dev, self.app, self.title, self.quality = dev, app, title, quality
         self.audio = audio
+        self.allow_h264 = allow_h264
+        self.h264_w = self.h264_h = 0
+        self.h264_cfg = b''
+        self.h264_gop = []
+        self.h264_gop_ok = False
+        self.h264_out = collections.deque()
+        self.h264_skipped_decode = False
+        self.h264_drops = 0
+        self.credit_stalls = 0
+        self.max_fps = max_fps
+        self.h264_enc_s = 0.0
+        self.qos = qos.AdaptiveQoS(base_quality=quality, video_quality=VIDEO_QUALITY, max_fps=max_fps)
         self.send_lock = threading.Lock()  # FRAMEs and AUDIO share the phone's socket
         self.audio_priority = threading.Condition()
         self.audio_waiters = 0
@@ -683,23 +722,148 @@ class Stream:
         self.finger_y_sent = None  # ... when the phone's picture was last sent
         self.scroll_ms = [0.0, 0, 0]  # find_scroll: total ms, calls, whole searches (for [stats])
         self.files = files.Files(adb, adb_argv, self.send_phone)  # uploads, the device's downloads
+        self.clip_lock = threading.Lock()
+        self.last_clipboard = None
+
+    def using_h264(self):
+        """under self.cv: True when sending raw H.264 access units to the phone"""
+        return self.allow_h264 and self.client is not None and bool(self.caps & CAP_H264)
+
+    def max_credits(self):
+        """under self.cv: in-flight FRAME limit for the active codec"""
+        return CREDITS_H264 if self.using_h264() else CREDITS
+
+    def seed_h264(self):
+        """under self.cv: queue SPS/PPS + current GOP so a new/refreshed H.264 client starts immediately"""
+        self.h264_out.clear()
+        if (self.h264_gop_ok and self.h264_gop and len(self.h264_gop) <= H264_SEED_MAX
+                and self.h264_w and self.h264_h):
+            first = self.h264_gop[0]
+            if self.h264_cfg and not h264_nal_info(first)[0]:
+                first = self.h264_cfg + first
+            self.h264_out.append((self.h264_w, self.h264_h, first, True))
+            for p in self.h264_gop[1:]:
+                self.h264_out.append((self.h264_w, self.h264_h, p, False))
+            self.cv.notify_all()
 
     # --- device -> frames
     def decode_loop(self):
         ctx, last = None, None
+        abr_enc, abr_spec, abr_pts, abr_idx, abr_need_idr = None, None, 0, 0, False
         ds = [0, 0, 0, 0, 0.0, time.monotonic()]  # decoded, differing, minor, noise dropped, its worst block, since
         try:
             for kind, *v in self.dev.packets():
                 if kind == 'size':
                     log('capture %dx%d' % tuple(v))
+                    with self.cv:
+                        self.h264_w, self.h264_h = v[0], v[1]
+                        self.h264_gop = []
+                        self.h264_gop_ok = False
+                        self.h264_out.clear()
                     ctx = av.CodecContext.create('h264', 'r')
                     ctx.thread_count = 1  # frame threads would add a frame of delay
+                    abr_enc = abr_spec = None
                     continue
+                pkt = v[0]
+                cfg, is_idr = h264_nal_info(pkt)
+                with self.cv:
+                    if cfg:
+                        self.h264_cfg = cfg
+                    if is_idr:
+                        self.h264_gop = [pkt]
+                        self.h264_gop_ok = bool(self.h264_cfg)
+                    elif self.h264_gop_ok:
+                        if len(self.h264_gop) < H264_GOP_MAX:
+                            self.h264_gop.append(pkt)
+                        else:
+                            self.h264_gop_ok = False
+                    using_h264 = self.using_h264()
+                    target_br = self.qos.h264_target_bitrate() if using_h264 else None
+                    fps_div = (2 if self.saving else self.qos.h264_fps_div) if using_h264 else 1
+                    want_abr = using_h264 and (target_br is not None or fps_div > 1)
+                    if using_h264 and not want_abr and (abr_enc is None or is_idr):
+                        abr_enc = abr_spec = None
+                        au = (self.h264_cfg + pkt) if (is_idr and not cfg and self.h264_cfg) else pkt
+                        if is_idr and len(self.h264_out) > H264_OUT_DROP_AT:
+                            self.h264_drops = getattr(self, 'h264_drops', 0) + len(self.h264_out)
+                            self.h264_out.clear()
+                        self.h264_out.append((self.h264_w, self.h264_h, au, is_idr))
+                        self.h264_enc_s = 0.0
+                        self.h264_skipped_decode = True
+                        self.cv.notify_all()
+                        passthrough = True
+                        replay = None
+                        replay_cfg = b''
+                    elif using_h264 and self.h264_skipped_decode and not is_idr:
+                        # Avoid synchronous GOP replay freeze: stay in passthrough until the next IDR.
+                        self.h264_out.append((self.h264_w, self.h264_h, pkt, False))
+                        self.h264_enc_s = 0.0
+                        self.cv.notify_all()
+                        passthrough = True
+                        replay = None
+                        replay_cfg = b''
+                        decode_pkt = pkt
+                    else:
+                        passthrough = False
+                        replay = (list(self.h264_gop[:-1])
+                                  if (not using_h264 and self.h264_skipped_decode and self.h264_gop_ok)
+                                  else None)
+                        replay_cfg = self.h264_cfg if replay is not None else b''
+                        decode_pkt = ((self.h264_cfg + pkt)
+                                      if (using_h264 and is_idr and not cfg and self.h264_cfg)
+                                      else pkt)
+                        self.h264_skipped_decode = False
+                if passthrough:
+                    self.ready.set()
+                    continue
+                if replay is not None and ctx is not None:
+                    for i, rp in enumerate(replay):
+                        try:
+                            data = (replay_cfg + rp) if (i == 0 and replay_cfg and not h264_nal_info(rp)[0]) else rp
+                            ctx.decode(av.Packet(data))
+                        except av.error.FFmpegError:
+                            pass
                 try:
-                    frames = ctx.decode(av.Packet(v[0]))
+                    frames = ctx.decode(av.Packet(decode_pkt))
                 except av.error.FFmpegError as e:
                     log('decode:', e)
                     continue
+                if using_h264:
+                    for f in frames:
+                        abr_idx += 1
+                        if fps_div > 1 and abr_enc is not None and (abr_idx % fps_div) != 0:
+                            continue
+                        if f.format.name != 'yuv420p':
+                            f = f.reformat(format='yuv420p')
+                        enc_br = target_br or 1200_000
+                        eff_fps = max(1, getattr(self, 'max_fps', 60) // fps_div)
+                        spec = (f.width, f.height, enc_br, eff_fps)
+                        if abr_enc is None or abr_spec != spec:
+                            abr_enc = h264_encoder(f.width, f.height, enc_br, eff_fps)
+                            abr_spec = spec
+                            abr_need_idr = True
+                        f.pts = abr_pts
+                        abr_pts += 1
+                        f.pict_type = (av.video.frame.PictureType.I if abr_need_idr
+                                       else av.video.frame.PictureType.NONE)
+                        t0 = time.monotonic()
+                        pkts = abr_enc.encode(f)
+                        enc_dt = time.monotonic() - t0
+                        if pkts:
+                            abr_need_idr = False
+                        with self.cv:
+                            self.h264_enc_s = enc_dt
+                            for p in pkts:
+                                au = bytes(p)
+                                p_idr = bool(p.is_keyframe)
+                                if p_idr and len(self.h264_out) > H264_OUT_DROP_AT:
+                                    self.h264_drops = getattr(self, 'h264_drops', 0) + len(self.h264_out)
+                                    self.h264_out.clear()
+                                self.h264_out.append((f.width, f.height, au, p_idr))
+                            self.cv.notify_all()
+                    self.ready.set()
+                    continue
+                abr_enc = abr_spec = None
                 for f in frames:
                     ds[0] += 1
                     # the encoder repeats the last frame when nothing moves:
@@ -755,6 +919,7 @@ class Stream:
     # --- frames -> phone
     def send_loop(self):
         while not self.dead.is_set():
+            stalled_counted = False
             with self.cv:
                 while not self.dead.is_set():
                     now = time.monotonic()
@@ -762,12 +927,25 @@ class Stream:
                         # the video stopped or paused: its box once more, sharp
                         log('[video] ended: %dx%d at %d,%d' % box_desc(self.video))
                         self.force_box, self.video = self.video, None
+                    h264_mode = self.using_h264()
+                    if self.client:
+                        if h264_mode and self.qos.check_stall_h264(now):
+                            log('[qos] stall: %s' % self.qos.h264_summary())
+                        elif not h264_mode and self.qos.check_stall(now):
+                            log('[qos] stall: %s' % self.qos.summary())
+                    h264_ready = h264_mode and bool(self.h264_out)
+                    jpeg_ready = (not h264_mode) and self.frame is not None and (
+                        self.gen != self.sent_gen or self.force_box)
                     wait = 1
-                    if self.client and self.credits > 0 and self.frame is not None and (
-                            self.gen != self.sent_gen or self.force_box):
-                        if not (self.video and now < self.next_send):
+                    if self.client and self.credits > 0 and (h264_ready or jpeg_ready):
+                        if h264_ready or now >= self.next_send:
                             break
-                        wait = self.next_send - now  # video: at most video_fps()
+                        wait = min(wait, self.next_send - now)
+                    elif self.client and h264_ready and self.credits == 0 and not stalled_counted:
+                        self.credit_stalls = getattr(self, 'credit_stalls', 0) + 1
+                        stalled_counted = True
+                    if self.client and self.qos.in_flight:
+                        wait = min(wait, 0.5)
                     if self.pending:  # the last minor change goes out once things are still
                         if self.pending[2] + SETTLE <= now:
                             self.publish(*self.pending[:2])
@@ -779,15 +957,34 @@ class Stream:
                     self.cv.wait(max(wait, 0.005))
                 if self.dead.is_set():
                     return
-                c, f, y, gen = self.client, self.frame, self.frame_y, self.gen
-                ref = self.client_y if (self.caps & CAP_REGIONS and self.sent_gen != -1) else None
-                force, self.force_box = self.force_box, None
-                video, caps = self.video, self.caps
-                fy, fy_sent = self.finger_y, self.finger_y_sent
-                self.finger_y_sent = fy
-                self.credits -= 1
-                seq = self.seq
-                self.seq += 1
+                if self.using_h264() and self.h264_out:
+                    hw, hh, au, _ = self.h264_out.popleft()
+                    c, caps = self.client, self.caps
+                    self.credits -= 1
+                    seq = self.seq
+                    self.seq += 1
+                    h264_send = (hw, hh, au, c, caps, seq)
+                else:
+                    h264_send = None
+                    c, f, y, gen = self.client, self.frame, self.frame_y, self.gen
+                    ref = self.client_y if (self.caps & CAP_REGIONS and self.sent_gen != -1) else None
+                    force, self.force_box = self.force_box, None
+                    video, caps = self.video, self.caps
+                    fy, fy_sent = self.finger_y, self.finger_y_sent
+                    self.finger_y_sent = fy
+                    self.credits -= 1
+                    seq = self.seq
+                    self.seq += 1
+            if h264_send is not None:
+                hw, hh, au, c, caps, seq = h264_send
+                head = struct.pack('<IBHH', seq, 6, hw, hh)
+                with self.cv:
+                    self.qos.on_send(seq, time.monotonic())
+                if not self.send_frame(c, head + au, caps):
+                    with self.cv:
+                        self.qos.cancel_send(seq)
+                self.stats(getattr(self, 'h264_enc_s', 0.0), len(au), 1.0)
+                continue
             t0 = time.monotonic()
             W, H = f.width, f.height
             boxes = dirty_boxes(y, ref) if ref is not None and ref.size == y.size else 'full'
@@ -855,6 +1052,8 @@ class Stream:
                                 self.video = video = grown
                     if inside(box, video):
                         box, scale, quality = video, 2, VIDEO_QUALITY
+            with self.cv:
+                quality = self.qos.frame_quality(is_video=(scale == 2), force_sharp=bool(force))
             img = f.to_image()
             if box == 'full':
                 head = struct.pack('<IBHH', seq, 2, f.width, f.height)
@@ -867,6 +1066,8 @@ class Stream:
             img.save(out, 'JPEG', quality=quality)  # Pillow: 4:2:0 baseline
             jpg = out.getvalue()
             t1 = time.monotonic()
+            with self.cv:
+                self.qos.on_send(seq, t1)
             if self.send_frame(c, head + jpg, caps):
                 with self.cv:
                     if self.client is c:
@@ -876,8 +1077,12 @@ class Stream:
                         else:  # only the region changed on the phone
                             self.client_y = ref.copy()
                             self.client_y.paste(y.crop(box), box[:2])
-                        self.next_send = t0 + 1 / self.video_fps() if self.video else 0
+                        interval = self.qos.next_interval(self.video_fps() if self.video else None)
+                        self.next_send = t0 + interval if interval else 0.0
                         self.watch_video(t0, box, f.width, f.height)
+            else:
+                with self.cv:
+                    self.qos.cancel_send(seq)
             self.stats(t1 - t0, len(jpg), img.size[0] * img.size[1] / (f.width * f.height))
 
     def send_frame(self, c, payload, caps):
@@ -902,11 +1107,13 @@ class Stream:
             log('[video] ended by a scroll')
             with self.cv:
                 self.video = None
+        with self.cv:
+            quality = self.qos.frame_quality(is_video=False, force_sharp=False)
         img = f.to_image()
         parts, size = [], 0
         for b in boxes:
             out = io.BytesIO()
-            img.crop(b).save(out, 'JPEG', quality=self.quality)
+            img.crop(b).save(out, 'JPEG', quality=quality)
             j = out.getvalue()
             parts.append(struct.pack('<HHBI', b[0], b[1], 1, len(j)) + j)
             size += len(j)
@@ -914,6 +1121,8 @@ class Stream:
         # move: source rows d0 - dy .. d1 - dy go dy rows down (up if negative)
         head = struct.pack('<IBHHhHHB', seq, 5, W, H, dy, d0 - dy, d1 - dy, len(parts))
         t1 = time.monotonic()
+        with self.cv:
+            self.qos.on_send(seq, t1)
         if self.send_frame(c, head + b''.join(parts), caps):
             with self.cv:
                 if self.client is c:
@@ -922,8 +1131,12 @@ class Stream:
                     for b in boxes:
                         model.paste(y.crop(b), b[:2])
                     self.client_y = model
-                    self.next_send = t0 + 1 / self.video_fps() if self.video else 0
+                    interval = self.qos.next_interval(self.video_fps() if self.video else None)
+                    self.next_send = t0 + interval if interval else 0.0
                     self.watch_video(t0, 'full' if move else functools.reduce(union, boxes), W, H)
+        else:
+            with self.cv:
+                self.qos.cancel_send(seq)
         if move:
             self.scrolls += 1
         self.stats(t1 - t0, size, sum(area(b) for b in boxes) / (W * H))
@@ -961,58 +1174,110 @@ class Stream:
         now = time.monotonic()
         if now - s[3] >= 10:
             sm = self.scroll_ms
+            if hasattr(self, 'qos'):
+                qinfo = ', ' + (self.qos.h264_summary() if self.using_h264() else self.qos.summary())
+            else:
+                qinfo = ''
+            stalls = getattr(self, 'credit_stalls', 0)
+            drops = getattr(self, 'h264_drops', 0)
+            self.credit_stalls = 0
+            self.h264_drops = 0
+            hinfo = ', stalls %d, drops %d' % (stalls, drops) if (stalls or drops) else ''
             log('[stats] sent %.1f/s, encode %.1f ms, %.1f KB/frame, %.0f%% of the picture, %.0f kbit/s, %d scrolls'
-                '%s' % (s[0] / (now - s[3]), s[1] / s[0] * 1000, s[2] / s[0] / 1024, s[4] / s[0] * 100,
-                        s[2] * 8 / 1000 / (now - s[3]), self.scrolls,
-                        ' (search %.1f ms, %d of %d whole)' % (sm[0] / sm[1], sm[2], sm[1]) if sm[1] else ''))
+                '%s%s%s' % (s[0] / (now - s[3]), s[1] / s[0] * 1000, s[2] / s[0] / 1024, s[4] / s[0] * 100,
+                            s[2] * 8 / 1000 / (now - s[3]), self.scrolls,
+                            ' (search %.1f ms, %d of %d whole)' % (sm[0] / sm[1], sm[2], sm[1]) if sm[1] else '',
+                            qinfo, hinfo))
             self.st = [0, 0.0, 0, now, 0.0]
             self.scrolls = 0
             self.scroll_ms = [0.0, 0, 0]
 
-    def audio_loop(self, cap):
+    def audio_loop(self, cap, on_restarted=None):
         """device audio -> AUDIO (PCM) or AUDIO_OPUS messages while a phone
-        is attached"""
+        is attached; restarts sndcpy automatically if it drops mid-session."""
         seq, silent_since, enc, enc_rate = 0, None, None, 0
         stats_at = time.monotonic() + 10
-        try:
-            for chunk in cap.chunks():
+        started_at, backoff, fails = time.monotonic(), 0.5, 0
+        last_chunk, rx_gap_max, rx_over40 = None, 0.0, 0
+        while not self.dead.is_set():
+            try:
+                for chunk in cap.chunks():
+                    if self.dead.is_set():
+                        return
+                    chunk_now = time.monotonic()
+                    if last_chunk is not None:
+                        gap = chunk_now - last_chunk
+                        if gap <= 0.25:
+                            if gap > rx_gap_max:
+                                rx_gap_max = gap
+                            if gap > 0.04:
+                                rx_over40 += 1
+                    last_chunk = chunk_now
+                    if not chunk.strip(b'\0'):  # digital silence: nothing playing
+                        now = chunk_now
+                        silent_since = silent_since or now
+                        if now - silent_since > SILENCE_GATE:
+                            continue
+                    else:
+                        silent_since = None
+                    with self.cv:
+                        c, caps, remote = self.client, self.caps, self.remote
+                    if not c:
+                        continue
+                    if caps & CAP_OPUS:
+                        rate = OPUS_RATE_REMOTE if remote else OPUS_RATE_LAN
+                        if not enc or enc_rate != rate:
+                            enc, enc_rate = opus_encoder(rate), rate
+                        frame = av.AudioFrame(format='s16', layout='stereo', samples=len(chunk) // 4)
+                        frame.sample_rate, frame.pts = AUDIO_RATE, seq * (len(chunk) // 4)
+                        frame.planes[0].update(chunk)
+                        for pkt in enc.encode(frame):
+                            self.send_to(c, AUDIO_OPUS, struct.pack('<I', seq) + bytes(pkt))
+                    else:
+                        self.send_to(c, 3, struct.pack('<IH', seq, len(chunk) // 4) + chunk)
+                    seq += 1
+                    now = time.monotonic()
+                    if now >= stats_at:
+                        with self.audio_tx_lock:
+                            n, wait, wait_max, tx, tx_max = self.audio_tx
+                            self.audio_tx = [0, 0.0, 0.0, 0.0, 0.0]
+                        if n:
+                            log('[audio tx] %d packets, lock wait %.2f/%.1f ms avg/max, send %.2f/%.1f ms avg/max, '
+                                'rx_gap max %.1f ms >40 %d' % (
+                                    n, wait * 1000 / n, wait_max * 1000, tx * 1000 / n, tx_max * 1000,
+                                    rx_gap_max * 1000, rx_over40))
+                        rx_gap_max, rx_over40 = 0.0, 0
+                        stats_at = now + 10
+                return
+            except (EOFError, OSError) as e:
                 if self.dead.is_set():
                     return
-                if not chunk.strip(b'\0'):  # digital silence: nothing playing
-                    now = time.monotonic()
-                    silent_since = silent_since or now
-                    if now - silent_since > SILENCE_GATE:
-                        continue
-                else:
-                    silent_since = None
-                with self.cv:
-                    c, caps, remote = self.client, self.caps, self.remote
-                if not c:
+                if time.monotonic() - started_at > 15.0:
+                    fails, backoff = 0, 0.5
+                fails += 1
+                if fails > 5:
+                    log('audio ended: giving up after %d restarts' % (fails - 1))
+                    return
+                log('audio ended (%s: %s); restarting sndcpy in %.1f s' % (type(e).__name__, e, backoff))
+                cap.stop(restore_vol=False)
+                if self.dead.wait(backoff):
+                    return
+                backoff = min(backoff * 2.0, 8.0)
+                try:
+                    if fails == 1:
+                        getattr(cap, 'restart', cap.start)()
+                    else:
+                        cap.start()
+                except Exception as err:
+                    log('audio restart failed:', err)
                     continue
-                if caps & CAP_OPUS:
-                    rate = OPUS_RATE_REMOTE if remote else OPUS_RATE_LAN
-                    if not enc or enc_rate != rate:
-                        enc, enc_rate = opus_encoder(rate), rate
-                    frame = av.AudioFrame(format='s16', layout='stereo', samples=len(chunk) // 4)
-                    frame.sample_rate, frame.pts = AUDIO_RATE, seq * (len(chunk) // 4)
-                    frame.planes[0].update(chunk)
-                    for pkt in enc.encode(frame):
-                        self.send_to(c, AUDIO_OPUS, struct.pack('<I', seq) + bytes(pkt))
-                else:
-                    self.send_to(c, 3, struct.pack('<IH', seq, len(chunk) // 4) + chunk)
-                seq += 1
-                now = time.monotonic()
-                if now >= stats_at:
-                    with self.audio_tx_lock:
-                        n, wait, wait_max, tx, tx_max = self.audio_tx
-                        self.audio_tx = [0, 0.0, 0.0, 0.0, 0.0]
-                    if n:
-                        log('[audio tx] %d packets, lock wait %.2f/%.1f ms avg/max, send %.2f/%.1f ms avg/max' % (
-                            n, wait * 1000 / n, wait_max * 1000, tx * 1000 / n, tx_max * 1000))
-                    stats_at = now + 10
-        except (EOFError, OSError) as e:
-            if not self.dead.is_set():
-                log('audio ended:', type(e).__name__, e)
+                if self.dead.is_set():
+                    cap.stop(restore_vol=False)
+                    return
+                if on_restarted:
+                    on_restarted()
+                started_at = time.monotonic()
+                silent_since = None
 
     def send_to(self, c, typ, payload):
         waiting = time.monotonic()
@@ -1042,6 +1307,17 @@ class Stream:
                 with self.audio_priority:
                     self.audio_waiters -= 1
                     self.audio_priority.notify_all()
+
+    def on_device_clipboard(self, text):
+        data = utf8_truncate(text.encode('utf-8'), CLIPBOARD_MAX)
+        if not data:
+            return
+        with self.clip_lock:
+            if data == self.last_clipboard:
+                return
+            self.last_clipboard = data
+        if self.send_phone(CLIPBOARD, data):
+            log('clipboard to the phone: %d bytes' % len(data))
 
     def send_phone(self, typ, payload):
         """to the phone attached now, if any"""
@@ -1077,6 +1353,9 @@ class Stream:
                 except OSError:
                     self.remote = False
             self.video = self.force_box = None
+            self.h264_out.clear()
+            self.next_send = 0.0
+            self.qos.reset()
             self.hist = []
         if old:
             self.drop(old)
@@ -1113,10 +1392,24 @@ class Stream:
                         break
                     body, buf = buf[5:4 + ln], buf[4 + ln:]
                     if typ == 11:  # ACK
+                        ack_seq = struct.unpack('<I', body[:4])[0] if len(body) >= 4 else None
+                        changed = False
+                        summary = None
                         with self.cv:
                             if self.client is c:
-                                self.credits = min(CREDITS, self.credits + 1)
+                                self.credits = min(self.max_credits(), self.credits + 1)
+                                if ack_seq is not None:
+                                    if self.using_h264():
+                                        changed = self.qos.on_ack_h264(ack_seq, time.monotonic())
+                                        if changed:
+                                            summary = self.qos.h264_summary()
+                                    else:
+                                        changed = self.qos.on_ack(ack_seq, time.monotonic())
+                                        if changed:
+                                            summary = self.qos.summary()
                                 self.cv.notify_all()
+                        if changed:
+                            log('[qos] %s' % summary)
                     elif typ == 10 and len(body) >= 11:  # INPUT: touch snapshot
                         _, _, tx, ty, t = struct.unpack('<IHHHB', body[:11])
                         fingers = [(t, tx, ty)]
@@ -1142,16 +1435,31 @@ class Stream:
                             self.dev.key(KEYMAP[sym])
                         elif 0x20 <= sym < 0xF000 or 0xF900 <= sym < 0x110000:
                             self.dev.text(chr(sym))
-                    elif typ == REFRESH:  # the phone could not apply a partial frame
-                        log('[net] phone asked for a whole frame')
+                    elif typ == REFRESH:  # the phone could not apply a partial frame (or needs an IDR)
+                        log('[net] phone asked for a refresh')
                         with self.cv:
                             if self.client is c:
-                                self.sent_gen, self.client_y, self.video = -1, None, None
-                                self.cv.notify_all()
+                                if self.using_h264():
+                                    self.seed_h264()
+                                else:
+                                    self.sent_gen, self.client_y, self.video = -1, None, None
+                                    self.cv.notify_all()
                     elif typ == CAPS and len(body) >= 4:
                         with self.cv:
                             if self.client is c:
+                                was_h264 = self.using_h264()
                                 self.caps = struct.unpack('<I', body[:4])[0]
+                                now_h264 = self.using_h264()
+                                if now_h264 and not was_h264:
+                                    self.credits = max(self.credits, CREDITS_H264)
+                                    self.seed_h264()
+                                elif was_h264 and not now_h264:
+                                    self.credits = min(self.credits, CREDITS)
+                                    self.h264_out.clear()
+                                    self.sent_gen = -1
+                                    self.client_y = None
+                                    self.video = None
+                                    self.cv.notify_all()
                         log('[net] phone caps 0x%x' % self.caps)
                     elif typ == proto.POWER and body:
                         with self.cv:
@@ -1159,6 +1467,8 @@ class Stream:
                                 self.saving = body[0] == 1
                         log('[net] phone battery saving %s' % ('on' if body[0] == 1 else 'off'))
                     elif typ == CLIPBOARD and body:
+                        with self.clip_lock:
+                            self.last_clipboard = body
                         self.dev.set_clipboard(body.decode('utf-8', 'replace'))
                         log('clipboard from the phone: %d bytes' % len(body))
                     elif typ == QUIT:
@@ -1273,7 +1583,7 @@ class Service:
     def running(self):
         return self.stream is not None and not self.stream.dead.is_set()
 
-    def ensure(self, name):
+    def ensure(self, name, remote=False):
         with self.lock:
             if self.running() and self.prof == name:
                 return self.stream
@@ -1281,8 +1591,11 @@ class Service:
             pick_device(self.a.serial)
             a, p = self.a, self.profiles[name]
             self.prof_p = p
-            dev = Device(a.size, p['dpi'], a.fps, a.bitrate, p['font_scale'], not a.no_immersive, kept)
-            stream = Stream(dev, p['app'], p['title'], a.quality, p['audio'])
+            bitrate = a.bitrate
+            dev = Device(a.size, p['dpi'], a.fps, bitrate, p['font_scale'], not a.no_immersive, kept)
+            stream = Stream(dev, p['app'], p['title'], a.quality, p['audio'],
+                            max_fps=a.fps, allow_h264=not a.no_h264)
+            dev.on_clipboard = stream.on_device_clipboard
             audio = None
             try:
                 dev.start()
@@ -1309,6 +1622,10 @@ class Service:
                                 if not stream.dead.is_set():
                                     dev.start_app(p['app'])
                             return
+                        def bring_front():
+                            with self.lock:
+                                if not stream.dead.is_set():
+                                    dev.start_app(p['app'])
                         # Serialize the foreground handoff with session stop:
                         # otherwise a late sndcpy startup could reopen the app
                         # after the phone had already disconnected.
@@ -1318,7 +1635,7 @@ class Service:
                                 return
                             # sndcpy briefly takes the foreground on Android.
                             dev.start_app(p['app'])
-                            threading.Thread(target=stream.audio_loop, args=(audio,), daemon=True).start()
+                            threading.Thread(target=stream.audio_loop, args=(audio, bring_front), daemon=True).start()
                     threading.Thread(target=start_audio, daemon=True).start()
                 threading.Thread(target=dev.follow_orientation, args=(stream.dead,), daemon=True).start()
                 if not a.keep_screen_on:
@@ -1387,7 +1704,7 @@ class Service:
         if not (self.running() and self.prof == name):
             proto.notice(c, p['title'], [text('starting', p['title'])])
         try:
-            stream = self.ensure(name)
+            stream = self.ensure(name, remote=bool(remote))
         except Exception as e:
             log('start failed:', e)
             proto.notice(c, p['title'], text('no_device'))
@@ -1497,10 +1814,81 @@ def box_desc(b):
     return b[2] - b[0], b[3] - b[1], b[0], b[1]
 
 
+def utf8_truncate(data, limit):
+    """truncate UTF-8 bytes to at most limit without splitting a character"""
+    if len(data) <= limit:
+        return data
+    end = limit
+    while end > 0 and (data[end] & 0xC0) == 0x80:
+        end -= 1
+    return data[:end]
+
+
+def h264_encoder(w, h, bitrate, fps):
+    """Low-latency single-slice Annex-B H.264 encoder for congestion ABR."""
+    ctx = av.CodecContext.create('libx264', 'w')
+    ctx.width, ctx.height = w, h
+    ctx.pix_fmt = 'yuv420p'
+    ctx.time_base = Fraction(1, max(1, fps))
+    ctx.bit_rate = bitrate
+    ctx.thread_count = 1
+    kbps = max(200, bitrate // 1000)
+    buf_kb = max(150, kbps // 2)
+    ctx.options = {
+        'preset': 'ultrafast',
+        'tune': 'zerolatency',
+        'x264-params': 'sliced-threads=0:slices=1:repeat-headers=1:keyint=%d:'
+                       'vbv-maxrate=%d:vbv-bufsize=%d:rc-lookahead=0:bframes=0:sync-lookahead=0'
+                       % (max(30, fps * 2), kbps, buf_kb),
+    }
+    ctx.open()
+    return ctx
+
+
+def h264_nal_info(pkt):
+    """Return (sps_pps_bytes, is_idr) for an Annex-B H.264 packet."""
+    n = len(pkt)
+    starts = []
+    i = 0
+    while i + 3 < n:
+        if pkt[i] == 0 and pkt[i + 1] == 0 and pkt[i + 2] == 1:
+            nal_start = i - 1 if (i > 0 and pkt[i - 1] == 0) else i
+            starts.append((nal_start, pkt[i + 3] & 31))
+            i += 3
+        else:
+            i += 1
+    cfg = bytearray()
+    is_idr = False
+    for idx, (s, t) in enumerate(starts):
+        e = starts[idx + 1][0] if idx + 1 < len(starts) else n
+        if t in (7, 8):
+            cfg.extend(pkt[s:e])
+        elif t == 5:
+            is_idr = True
+    return bytes(cfg), is_idr
+
+
+def read_device_message(read_fn):
+    """parse one scrcpy DeviceMessage (big-endian)"""
+    typ = read_fn(1)[0]
+    if typ == DEVICE_MSG_CLIPBOARD:
+        ln, = struct.unpack('>I', read_fn(4))
+        if ln > DEVICE_MSG_MAX_CLIPBOARD:
+            raise ValueError('clipboard too large: %d' % ln)
+        return ('clipboard', read_fn(ln).decode('utf-8', 'replace'))
+    if typ == DEVICE_MSG_ACK_CLIPBOARD:
+        seq, = struct.unpack('>Q', read_fn(8))
+        return ('ack_clipboard', seq)
+    if typ == DEVICE_MSG_UHID_OUTPUT:
+        uid, dlen = struct.unpack('>HH', read_fn(4))
+        return ('uhid', uid, read_fn(dlen))
+    raise ValueError('unknown device message %d' % typ)
+
+
 def opus_encoder(rate):
     ctx = av.CodecContext.create('libopus', 'w')
     ctx.sample_rate, ctx.layout, ctx.format, ctx.bit_rate = AUDIO_RATE, 'stereo', 's16', rate
-    ctx.options = {'application': 'audio', 'frame_duration': '20'}
+    ctx.options = {'application': 'lowdelay', 'frame_duration': '20'}
     return ctx
 
 
@@ -1718,8 +2106,9 @@ def main(argv=None):
     ap.add_argument('--title', default='Android')
     ap.add_argument('--size', type=int, default=720)
     ap.add_argument('--dpi', type=int, default=272)
-    ap.add_argument('--fps', type=int, default=30)
-    ap.add_argument('--bitrate', type=int, default=8000000)
+    ap.add_argument('--fps', type=int, default=60)
+    ap.add_argument('--bitrate', type=int, default=2000000)
+    ap.add_argument('--no-h264', action='store_true', help='disable raw H.264 passthrough (always transcode to JPEG)')
     ap.add_argument('--quality', type=int, default=80)
     ap.add_argument('--font-scale', type=float, default=1.15)
     ap.add_argument('--no-immersive', action='store_true', help='keep the status bar')

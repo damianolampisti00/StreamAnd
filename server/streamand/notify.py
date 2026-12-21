@@ -28,7 +28,7 @@ from .config import log
 
 POLL = 4             # s between reads of the device's notifications
 EVENTS = 200         # kept for phones that were offline
-SILENCE = 15 * 60    # s without a message from a phone: it is gone
+SILENCE = 45 * 60    # s without a message from a phone: it is gone
 # ongoing (0x2), foreground service (0x40), group summary (0x200): not news
 SKIP_FLAGS = 0x2 | 0x40 | 0x200
 

@@ -271,16 +271,21 @@ class Files:
     def watch(self, dead, wanted):
         """the session's thread: dead is set when it ends; wanted() says
         whether a phone that takes files is attached now"""
+        wait = POLL
         self.start()
-        while not dead.wait(POLL):
+        while not dead.wait(wait):
             if self.base is None:  # adb was not ready at the start
                 self.start()
+                wait = min(wait * 2, 30.0) if self.base is None else POLL
                 continue
             if not wanted():
+                wait = POLL
                 continue
             cur = self.listing()
             if cur is None:
+                wait = min(wait * 2, 30.0)
                 continue
+            wait = POLL
             for entry in self.check(cur):
                 self.offer(entry)
 

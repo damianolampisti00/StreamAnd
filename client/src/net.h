@@ -38,6 +38,7 @@ struct conf {
     char hubkey[128];  /* its secret: signs AUTH v2, never sent */
     char pin[65];      /* SHA-256 of the server's public key, hex */
     char profile[64];  /* the app profile to open (empty: the server's default) */
+    int ping_remote;   /* remote keepalive seconds (0 = auto by tunnel URL) */
 };
 
 extern struct conf g_conf;

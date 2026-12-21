@@ -71,8 +71,10 @@
 #include "files.h"
 #include "audio_jitter.h"
 #include "frame_parts.h"
+#include "h264_format.h"
 #include "menubar.h"
 #include "net.h"
+#include "omx_h264.h"
 
 /* ---------------------------------------------------------------- shared */
 
@@ -160,19 +162,26 @@ static void wait_active(void)
 }
 static volatile int g_connected;
 static volatile int g_redraw = 1;     /* main loop: draw on the next tick */
+static int g_main_chid = -1, g_frame_domain = -1;
 static char g_title[160];             /* app title from HELLO */
 static volatile int g_audio_rate;     /* from HELLO; 0 until known */
 
-/* frame mailbox: network -> decode thread (latest wins, except regions:
- * screen 3 covers only part of the picture, so it is never replaced) */
+/* frame queue: network -> decode thread. 16 slots decouple net_thread from
+ * OMX input waits so audio keeps flowing smoothly (strictly > server
+ * CREDITS_H264 = 12); standalone full JPEGs may still overwrite the tail
+ * slot if it is also non-ordered. */
+#define FBOX_Q 16
+typedef struct {
+    unsigned char *data;
+    size_t len, cap;
+    int screen, fw, fh, rx, ry;
+} fbox_slot;
 static struct {
     pthread_mutex_t m;
-    pthread_cond_t c;      /* a frame arrived, or the slot became free */
-    unsigned char *data;   /* JPEG */
-    size_t len, cap;
-    int screen, full;
-    int fw, fh, rx, ry;    /* screen 3: whole picture size, region position */
-} fbox = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, 0, 0, 0, 0 };
+    pthread_cond_t c;      /* a frame arrived, or a slot became free */
+    fbox_slot q[FBOX_Q];
+    int rd, wr, count;
+} fbox = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, { { 0 } }, 0, 0, 0 };
 
 #define CAP_REGIONS 1      /* CAPS (type 21): this client understands FRAME screen 3 */
 #define CAP_HALF 2         /* ... and screen 4 (a region at half size, scaled up here) */
@@ -180,12 +189,23 @@ static struct {
 #define CAP_ODD_MOVE 8     /* ... whose move may be by an odd number of rows */
 #define CAP_OPUS 16        /* AUDIO_OPUS (type 23) instead of PCM: ~150 kbit/s, not 1.5 Mbit/s */
 #define CAP_FRAME_PART 64   /* FRAME_PART (type 24): audio may pass between video chunks */
+#define CAP_H264 128        /* FRAME screen 6: raw H.264 Annex-B access unit (OpenMAX IL) */
 #define MSG_FRAME_PART 24
 
 static OpusDecoder *g_opus;
 static opus_int16 g_opus_pcm[5760 * 2]; /* the longest Opus packet: 120 ms */
+static volatile int g_h264_ok;          /* libOmxCore.so available (set in main, cleared on fallback) */
 #define IS_REGION(s) ((s) >= 3 && (s) <= 5) /* partial updates: never replaced */
+#define IS_ORDERED(s) (IS_REGION(s) || (s) == 6) /* regions and H.264 AUs: never replaced */
 #define HAS_XY(s) ((s) == 3 || (s) == 4)
+
+static void send_caps(void)
+{
+    unsigned char caps[4];
+    put_u32(caps, CAP_REGIONS | CAP_HALF | CAP_COMPOSITE | CAP_ODD_MOVE | CAP_OPUS | CAP_FILES |
+            CAP_FRAME_PART | (g_h264_ok ? CAP_H264 : 0));
+    send_msg(MSG_CAPS, caps, 4);
+}
 
 /* audio ring: network -> audio thread, interleaved s16 stereo */
 #define RING_BYTES (32768 * 4) /* 1 s at 32 kHz */
@@ -201,6 +221,9 @@ static struct {
     volatile double ratio_sum;
     volatile unsigned ratio_n;
     volatile double decode_ms;
+    volatile double draw_ms_sum, draw_ms_max;
+    volatile unsigned draw_n;
+    volatile double frame_gap_max_ms;
     volatile double audio_interval_sum_ms, audio_interval_max_ms;
     volatile unsigned audio_intervals, audio_over40_ms;
 } st;
@@ -256,6 +279,10 @@ static void ring_put(const unsigned char *p, size_t n)
  * disconnects in the background). In the app: long press, Paste. No polling;
  * the text itself is never logged.
  */
+static pthread_mutex_t g_clip_m = PTHREAD_MUTEX_INITIALIZER;
+static char g_last_clip[4001];
+static size_t g_last_clip_len;
+
 static void send_clipboard(void)
 {
     char *data = NULL;
@@ -264,11 +291,32 @@ static void send_clipboard(void)
         while (n > 0 && data[n - 1] == 0)
             n--;
         if (n > 0 && n <= 4000) {
+            pthread_mutex_lock(&g_clip_m);
+            memcpy(g_last_clip, data, n);
+            g_last_clip_len = n;
+            pthread_mutex_unlock(&g_clip_m);
             send_msg(19, (const unsigned char *)data, n);
             logmsg("clipboard sent (%u bytes)\n", n);
         }
     }
     free(data);
+}
+
+static void recv_clipboard(const unsigned char *data, size_t n)
+{
+    if (!n || n > 4000)
+        return;
+    pthread_mutex_lock(&g_clip_m);
+    if (n == g_last_clip_len && !memcmp(g_last_clip, data, n)) {
+        pthread_mutex_unlock(&g_clip_m);
+        return;
+    }
+    memcpy(g_last_clip, data, n);
+    g_last_clip_len = n;
+    pthread_mutex_unlock(&g_clip_m);
+    empty_clipboard();
+    if (set_clipboard_data("text/plain", (unsigned int)n, (const char *)data) >= 0)
+        logmsg("clipboard received (%u bytes)\n", (unsigned)n);
 }
 
 /* APPS: {"current", "default", "apps": [{"name", "title"}...]} */
@@ -420,6 +468,7 @@ static void *net_thread(void *arg)
     size_t cap = 0;
     streamand_frame_parts frame_parts = {0};
     (void)arg;
+    bps_initialize();
     while (!g_quit) {
         int rc;
         if (!g_active || !g_paired) {
@@ -441,12 +490,7 @@ static void *net_thread(void *arg)
         }
         g_connected = 1;
         frame_parts.total = frame_parts.next = 0;
-        {
-            unsigned char caps[4];
-            put_u32(caps, CAP_REGIONS | CAP_HALF | CAP_COMPOSITE | CAP_ODD_MOVE | CAP_OPUS | CAP_FILES |
-                    CAP_FRAME_PART);
-            send_msg(MSG_CAPS, caps, 4); /* the server may send regions */
-        }
+        send_caps(); /* advertise capabilities (including H.264 when OpenMAX IL is present) */
         send_power();
         files_connected(1);
         send_clipboard();
@@ -502,25 +546,33 @@ static void *net_thread(void *arg)
                     send_msg(11, ack, 4);
                     st.frames_rx++;
                     pthread_mutex_lock(&fbox.m);
-                    /* a region waiting would be lost: wait for the decoder */
-                    while (fbox.full && (IS_REGION(fbox.screen) || IS_REGION(msg[4])) && !g_quit)
-                        pthread_cond_wait(&fbox.c, &fbox.m);
-                    if (fbox.full)
-                        st.frames_replaced++;
-                    if (fbox.cap < msglen + 1) {
-                        fbox.cap = (msglen + 1) * 2;
-                        fbox.data = realloc(fbox.data, fbox.cap);
+                    {
+                        fbox_slot *slot = NULL;
+                        int tail = (fbox.wr + FBOX_Q - 1) % FBOX_Q;
+                        if (!IS_ORDERED(msg[4]) && fbox.count > 0 && !IS_ORDERED(fbox.q[tail].screen)) {
+                            slot = &fbox.q[tail];
+                            st.frames_replaced++;
+                        } else {
+                            while (fbox.count == FBOX_Q && !g_quit)
+                                pthread_cond_wait(&fbox.c, &fbox.m);
+                            slot = &fbox.q[fbox.wr];
+                            fbox.wr = (fbox.wr + 1) % FBOX_Q;
+                            fbox.count++;
+                        }
+                        if (slot->cap < msglen + 1) {
+                            slot->cap = (msglen + 1) * 2;
+                            slot->data = realloc(slot->data, slot->cap);
+                        }
+                        slot->len = msglen - hl;
+                        memcpy(slot->data, msg + hl, slot->len);
+                        slot->screen = msg[4];
+                        slot->fw = get_u16(msg + 5);
+                        slot->fh = get_u16(msg + 7);
+                        if (hl == 13) {
+                            slot->rx = get_u16(msg + 9);
+                            slot->ry = get_u16(msg + 11);
+                        }
                     }
-                    fbox.len = msglen - hl;
-                    memcpy(fbox.data, msg + hl, fbox.len);
-                    fbox.screen = msg[4];
-                    fbox.fw = get_u16(msg + 5);
-                    fbox.fh = get_u16(msg + 7);
-                    if (hl == 13) {
-                        fbox.rx = get_u16(msg + 9);
-                        fbox.ry = get_u16(msg + 11);
-                    }
-                    fbox.full = 1;
                     pthread_cond_broadcast(&fbox.c);
                     pthread_mutex_unlock(&fbox.m);
                 }
@@ -538,6 +590,9 @@ static void *net_thread(void *arg)
                     }
                     st.audio_pkts++;
                 }
+                break;
+            case MSG_CLIPBOARD:
+                recv_clipboard(body, blen);
                 break;
             case 23: /* AUDIO_OPUS: u32 seq, one packet at 48 kHz stereo */
                 if (len - 1 > 4) {
@@ -563,6 +618,7 @@ static void *net_thread(void *arg)
             sleep(1);
     }
     streamand_frame_parts_free(&frame_parts);
+    bps_shutdown();
     return NULL;
 }
 
@@ -642,8 +698,8 @@ static int route_changed(void)
 static void *audio_thread(void *arg)
 {
     snd_pcm_t *h = NULL;
-    int rate = 0, frag = 0, buffering = 1, target = 0, trim_at = 0;
-    size_t n_in = 0, n_out;
+    int rate = 0, frag = 0, buffering = 1, target = 0, trim_at = 0, need_fade_in = 1;
+    size_t n_in = 0, n_out, fade_frames = 0;
     double acc = 0, dry_since = 0, max_dev = 0.005, stable_since = 0;
     unsigned char *buf = NULL, *inb = NULL;
     (void)arg;
@@ -659,6 +715,7 @@ static void *audio_thread(void *arg)
             ring.rd = ring.fill = 0;
             pthread_mutex_unlock(&ring.m);
             buffering = 1;
+            need_fade_in = 1;
             wait_active();
             continue;
         }
@@ -678,6 +735,7 @@ static void *audio_thread(void *arg)
             if (!g_active)
                 continue;
             rate = g_audio_rate;
+            fade_frames = streamand_audio_declick_frames(rate);
             target = streamand_audio_target_base(g_remote_mode);
             trim_at = target * 2;
             stable_since = now_ms();
@@ -753,6 +811,7 @@ static void *audio_thread(void *arg)
             ring.rd = (ring.rd + drop) % RING_BYTES;
             ring.fill -= drop;
             st.trims++;
+            need_fade_in = 1;
         }
         if (buffering && ring.fill >= streamand_audio_prebuffer_bytes(frag, target)) {
             buffering = 0;
@@ -802,21 +861,19 @@ static void *audio_thread(void *arg)
         pthread_mutex_unlock(&ring.m);
 
         if (!buffering && got == (n_in + 1) * 4) {
-            const int16_t *in = (const int16_t *)inb;
-            int16_t *out = (int16_t *)buf;
-            size_t k;
-            for (k = 0; k < n_out; k++) {
-                double x = (double)k * n_in / n_out, f;
-                size_t i = (size_t)x;
-                f = x - i;
-                out[2 * k] = (int16_t)(in[2 * i] + (in[2 * i + 2] - in[2 * i]) * f);
-                out[2 * k + 1] = (int16_t)(in[2 * i + 1] + (in[2 * i + 3] - in[2 * i + 1]) * f);
+            streamand_audio_resample_s16((int16_t *)buf, n_out, (const int16_t *)inb, n_in);
+            if (need_fade_in) {
+                streamand_audio_fade_in_s16((int16_t *)buf, n_out, fade_frames);
+                need_fade_in = 0;
             }
         } else {
             if (got > (size_t)frag)
                 got = frag;
             memcpy(buf, inb, got);
+            if (!buffering && got >= 4)
+                streamand_audio_fade_out_s16((int16_t *)buf, got / 4, fade_frames);
             memset(buf + got, 0, frag - got);
+            need_fade_in = 1;
             if (!buffering && g_connected) {
                 st.underruns++; /* counts gaps, not silent fragments */
                 {
@@ -886,6 +943,7 @@ typedef struct {
     int w, h;      /* image */
     int pw, ph;    /* Y plane (whole MCUs) */
     int cw, ch;    /* chroma planes */
+    int nv12;      /* 0 = planar Y/U/V (JPEG), 1 = semi-planar NV12 (u holds UV) */
     unsigned char *y, *u, *v;
 } yuv_t;
 
@@ -919,7 +977,7 @@ static int decode_yuv(const unsigned char *jpg, size_t len, yuv_t *out)
     ph = ci.comp_info[0].height_in_blocks * 8;
     cw = ci.comp_info[1].width_in_blocks * 8;
     ch = ci.comp_info[1].height_in_blocks * 8;
-    if (pw != out->pw || ph != out->ph) {
+    if (pw != out->pw || ph != out->ph || out->nv12) {
         free(out->y);
         free(out->u);
         free(out->v);
@@ -927,6 +985,7 @@ static int decode_yuv(const unsigned char *jpg, size_t len, yuv_t *out)
         out->ph = ph;
         out->cw = cw;
         out->ch = ch;
+        out->nv12 = 0;
         /* raw output always writes whole MCU rows: room for 16 extra lines */
         out->y = malloc(pw * (ph + 16));
         out->u = malloc(cw * (ch + 8));
@@ -953,23 +1012,92 @@ static int decode_yuv(const unsigned char *jpg, size_t len, yuv_t *out)
 }
 
 /*
- * Decoded frames: decode thread -> main (latest wins). Decoding runs on the
- * second core: a 720x720 frame takes 12-17 ms on a Q5, and decoding in the
- * main loop capped the picture at ~14 fps with many frames replaced. Three
- * buffers: the decoder never writes the one waiting
- * (ready) or the one being uploaded (busy).
+ * Decoded frames: decode/OMX output thread -> main. Four buffers back a
+ * 2-frame display FIFO (1 busy uploading, up to 2 queued, 1 being written),
+ * smoothing out bursts when two OMX frames arrive in one VSync tick.
  */
+#define DBOX_SLOTS 4
+#define DBOX_MAX_Q 2
 static struct {
     pthread_mutex_t m;
-    yuv_t buf[3];
-    int screen[3];
-    int ready, busy;
-} dbox = { PTHREAD_MUTEX_INITIALIZER };
+    yuv_t buf[DBOX_SLOTS];
+    int screen[DBOX_SLOTS];
+    int q[DBOX_MAX_Q];
+    int q_rd, q_n, busy, writing, woke;
+} dbox = { PTHREAD_MUTEX_INITIALIZER, { { 0 } }, { 0 }, { 0 }, 0, 0, -1, -1, 0 };
+
+static void wake_main_frame(void)
+{
+    bps_event_t *ev = NULL;
+    if (g_main_chid < 0 || g_frame_domain < 0)
+        return;
+    if (bps_event_create(&ev, (unsigned)g_frame_domain, 1, NULL, NULL) == BPS_SUCCESS) {
+        if (bps_channel_push_event(g_main_chid, ev) != BPS_SUCCESS)
+            bps_event_destroy(ev);
+    }
+}
+
+static int dbox_alloc_slot(void)
+{
+    int s, k, used;
+    for (s = 0; s < DBOX_SLOTS; s++) {
+        if (s == dbox.busy || s == dbox.writing)
+            continue;
+        used = 0;
+        for (k = 0; k < dbox.q_n; k++) {
+            if (dbox.q[(dbox.q_rd + k) % DBOX_MAX_Q] == s) {
+                used = 1;
+                break;
+            }
+        }
+        if (!used) {
+            dbox.writing = s;
+            return s;
+        }
+    }
+    return -1;
+}
+
+static int dbox_push_slot(int slot, int scr)
+{
+    int wake;
+    if (dbox.writing == slot)
+        dbox.writing = -1;
+    if (dbox.q_n == DBOX_MAX_Q) {
+        dbox.q_rd = (dbox.q_rd + 1) % DBOX_MAX_Q;
+        dbox.q_n--;
+        st.frames_replaced++;
+    }
+    dbox.screen[slot] = scr;
+    dbox.q[(dbox.q_rd + dbox.q_n) % DBOX_MAX_Q] = slot;
+    dbox.q_n++;
+    wake = !dbox.woke;
+    dbox.woke = 1;
+    return wake;
+}
+
+static void dbox_abort_slot(int slot)
+{
+    if (dbox.writing == slot)
+        dbox.writing = -1;
+}
+
+static int dbox_pop_slot(void)
+{
+    int s;
+    if (!dbox.q_n)
+        return -1;
+    s = dbox.q[dbox.q_rd];
+    dbox.q_rd = (dbox.q_rd + 1) % DBOX_MAX_Q;
+    dbox.q_n--;
+    dbox.busy = s;
+    return s;
+}
 
 /* dst becomes a copy of src (planes reallocated when the size changes) */
 static void yuv_copy(yuv_t *dst, const yuv_t *src)
 {
-    if (dst->pw != src->pw || dst->ph != src->ph) {
+    if (dst->pw != src->pw || dst->ph != src->ph || dst->nv12 != src->nv12) {
         free(dst->y);
         free(dst->u);
         free(dst->v);
@@ -977,15 +1105,20 @@ static void yuv_copy(yuv_t *dst, const yuv_t *src)
         dst->ph = src->ph;
         dst->cw = src->cw;
         dst->ch = src->ch;
+        dst->nv12 = src->nv12;
         dst->y = malloc(src->pw * (src->ph + 16));
-        dst->u = malloc(src->cw * (src->ch + 8));
-        dst->v = malloc(src->cw * (src->ch + 8));
+        dst->u = malloc(src->nv12 ? src->pw * (src->ph / 2) : src->cw * (src->ch + 8));
+        dst->v = src->nv12 ? NULL : malloc(src->cw * (src->ch + 8));
     }
     dst->w = src->w;
     dst->h = src->h;
     memcpy(dst->y, src->y, src->pw * src->ph);
-    memcpy(dst->u, src->u, src->cw * src->ch);
-    memcpy(dst->v, src->v, src->cw * src->ch);
+    if (src->nv12) {
+        memcpy(dst->u, src->u, src->pw * (src->ph / 2));
+    } else {
+        memcpy(dst->u, src->u, src->cw * src->ch);
+        memcpy(dst->v, src->v, src->cw * src->ch);
+    }
 }
 
 /* a region (16-pixel aligned, from FRAME screen 3) into the whole picture */
@@ -1080,48 +1213,159 @@ static int yuv_paste2x(yuv_t *dst, const yuv_t *part, int x, int y)
     return 0;
 }
 
+static void on_h264_frame(const uint8_t *data, size_t size, int w, int h,
+                          int stride, int slice, unsigned color_fmt, void *user)
+{
+    int slot, rc = -1;
+    double t0;
+    (void)user;
+    if (!g_active || w <= 0 || h <= 0 || (h & 1) != 0)
+        return;
+    pthread_mutex_lock(&dbox.m);
+    slot = dbox_alloc_slot();
+    pthread_mutex_unlock(&dbox.m);
+    if (slot < 0)
+        return;
+
+    t0 = now_ms();
+    if (dbox.buf[slot].pw != w || dbox.buf[slot].ph != h || !dbox.buf[slot].nv12) {
+        free(dbox.buf[slot].y);
+        free(dbox.buf[slot].u);
+        free(dbox.buf[slot].v);
+        dbox.buf[slot].v = NULL;
+        dbox.buf[slot].pw = w;
+        dbox.buf[slot].ph = h;
+        dbox.buf[slot].cw = w / 2;
+        dbox.buf[slot].ch = h / 2;
+        dbox.buf[slot].nv12 = 1;
+        dbox.buf[slot].y = malloc((size_t)w * (size_t)h);
+        dbox.buf[slot].u = malloc((size_t)w * (size_t)(h / 2));
+    }
+    if (!dbox.buf[slot].y || !dbox.buf[slot].u) {
+        pthread_mutex_lock(&dbox.m);
+        dbox_abort_slot(slot);
+        pthread_mutex_unlock(&dbox.m);
+        return;
+    }
+    dbox.buf[slot].w = w;
+    dbox.buf[slot].h = h;
+    if (color_fmt == STREAMAND_OMX_COLOR_TILED_NV12)
+        rc = streamand_nv12_detile(data, size, w, h, dbox.buf[slot].y, w, dbox.buf[slot].u, w);
+    else if (color_fmt == STREAMAND_OMX_COLOR_LINEAR_NV12)
+        rc = streamand_nv12_copy_linear(data, size, w, h, stride, slice,
+                                        dbox.buf[slot].y, w, dbox.buf[slot].u, w);
+    if (rc == 0) {
+        int wake;
+        st.decode_ms += now_ms() - t0;
+        st.frames_decoded++;
+        pthread_mutex_lock(&dbox.m);
+        wake = dbox_push_slot(slot, 6);
+        pthread_mutex_unlock(&dbox.m);
+        if (wake)
+            wake_main_frame();
+    } else {
+        pthread_mutex_lock(&dbox.m);
+        dbox_abort_slot(slot);
+        pthread_mutex_unlock(&dbox.m);
+    }
+}
+
 static void *decode_thread(void *arg)
 {
     unsigned char *jpg = NULL;
     size_t cap = 0;
     yuv_t canvas, part; /* the last whole picture, and a region before pasting */
     int have_canvas = 0;
+    omx_h264_t *omx = NULL;
+    double last_refresh = 0;
     (void)arg;
     memset(&canvas, 0, sizeof canvas);
     memset(&part, 0, sizeof part);
+    bps_initialize();
     while (!g_quit) {
         size_t len;
         int scr, w, fw, fh, rx, ry, rc;
         double t0;
         pthread_mutex_lock(&fbox.m);
-        while (!fbox.full && !g_quit)
+        while (fbox.count == 0 && !g_quit)
             pthread_cond_wait(&fbox.c, &fbox.m); /* signalled per frame, and by quit_all() */
-        { /* swap buffers instead of copying */
+        if (fbox.count > 0) { /* swap buffers instead of copying */
+            fbox_slot *slot = &fbox.q[fbox.rd];
             unsigned char *t = jpg;
             size_t tc = cap;
-            jpg = fbox.data;
-            cap = fbox.cap;
-            fbox.data = t;
-            fbox.cap = tc;
+            jpg = slot->data;
+            cap = slot->cap;
+            slot->data = t;
+            slot->cap = tc;
+            len = slot->len;
+            scr = slot->screen;
+            fw = slot->fw;
+            fh = slot->fh;
+            rx = slot->rx;
+            ry = slot->ry;
+            fbox.rd = (fbox.rd + 1) % FBOX_Q;
+            fbox.count--;
+        } else {
+            len = 0;
+            scr = fw = fh = rx = ry = 0;
         }
-        len = fbox.len;
-        scr = fbox.screen;
-        fw = fbox.fw;
-        fh = fbox.fh;
-        rx = fbox.rx;
-        ry = fbox.ry;
-        fbox.full = 0;
-        pthread_cond_broadcast(&fbox.c); /* the network may be waiting to queue a region */
+        pthread_cond_broadcast(&fbox.c);
         pthread_mutex_unlock(&fbox.m);
-        if (!g_active)
+        if (!g_active) {
             have_canvas = 0; /* disconnected: the server starts again with a whole frame */
+            if (omx) {
+                omx_h264_close(omx);
+                omx = NULL;
+            }
+        }
         if (g_quit || !len || !g_active)
             continue;
 
+        if (scr == 6) {
+            have_canvas = 0;
+            if (!omx || omx_h264_broken(omx)) {
+                if (omx)
+                    omx_h264_close(omx);
+                omx = omx_h264_open(fw, fh, 60, on_h264_frame, NULL);
+                if (!omx) {
+                    logmsg("omx h264 open failed; falling back to JPEG\n");
+                    g_h264_ok = 0;
+                    send_caps();
+                    send_msg(22, (const unsigned char *)"", 0);
+                    continue;
+                }
+            }
+            rc = omx_h264_feed(omx, jpg, len, (uint64_t)(now_ms() * 1000.0));
+            if (rc == 1) {
+                double now = now_ms();
+                if (now - last_refresh > 1000.0) {
+                    last_refresh = now;
+                    send_msg(22, (const unsigned char *)"", 0);
+                }
+            } else if (rc < 0 || omx_h264_broken(omx)) {
+                omx_h264_close(omx);
+                omx = omx_h264_open(fw, fh, 60, on_h264_frame, NULL);
+                if (!omx || omx_h264_feed(omx, jpg, len, (uint64_t)(now_ms() * 1000.0)) < 0) {
+                    logmsg("omx h264 decode failed; falling back to JPEG\n");
+                    omx_h264_close(omx);
+                    omx = NULL;
+                    g_h264_ok = 0;
+                    send_caps();
+                    send_msg(22, (const unsigned char *)"", 0);
+                }
+            }
+            continue;
+        }
+        if (omx) {
+            omx_h264_close(omx);
+            omx = NULL;
+        }
+
         pthread_mutex_lock(&dbox.m);
-        for (w = 0; w == dbox.ready || w == dbox.busy; w++)
-            ;
+        w = dbox_alloc_slot();
         pthread_mutex_unlock(&dbox.m);
+        if (w < 0)
+            continue;
         t0 = now_ms();
         if (IS_REGION(scr)) {
             rc = -1;
@@ -1134,6 +1378,9 @@ static void *decode_thread(void *arg)
             if (rc) {
                 /* the picture no longer matches the server's idea of it:
                  * REFRESH asks for a whole frame */
+                pthread_mutex_lock(&dbox.m);
+                dbox_abort_slot(w);
+                pthread_mutex_unlock(&dbox.m);
                 logmsg("partial frame (screen %d) dropped%s\n", scr, have_canvas ? ": refresh" : "");
                 if (have_canvas) /* once, until the whole frame comes */
                     send_msg(22, (const unsigned char *)"", 0);
@@ -1150,16 +1397,23 @@ static void *decode_thread(void *arg)
             }
         }
         if (rc == 0) {
+            int wake;
             st.decode_ms += now_ms() - t0;
             st.frames_decoded++;
             pthread_mutex_lock(&dbox.m);
-            if (dbox.ready >= 0)
-                st.frames_replaced++;
-            dbox.ready = w;
-            dbox.screen[w] = scr;
+            wake = dbox_push_slot(w, scr);
+            pthread_mutex_unlock(&dbox.m);
+            if (wake)
+                wake_main_frame();
+        } else {
+            pthread_mutex_lock(&dbox.m);
+            dbox_abort_slot(w);
             pthread_mutex_unlock(&dbox.m);
         }
     }
+    if (omx)
+        omx_h264_close(omx);
+    bps_shutdown();
     return NULL;
 }
 
@@ -1171,8 +1425,8 @@ static EGLDisplay g_dpy;
 static EGLSurface g_surf;
 static EGLContext g_ctx;
 static int g_sw, g_sh;
-static GLuint g_prog, g_tex[3];
-static int g_tex_w, g_tex_h;
+static GLuint g_prog, g_prog_nv12, g_tex[3];
+static int g_tex_w, g_tex_h, g_tex_nv12 = -1;
 static char g_group[64]; /* our window group: dialogs (pairing) show over it */
 
 static int gl_init(void)
@@ -1194,7 +1448,7 @@ static int gl_init(void)
     screen_set_window_property_iv(g_win, SCREEN_PROPERTY_USAGE, &usage);
     screen_set_window_property_iv(g_win, SCREEN_PROPERTY_FORMAT, &fmt);
     screen_set_window_property_iv(g_win, SCREEN_PROPERTY_IDLE_MODE, &idle);
-    if (screen_create_window_buffers(g_win, 2))
+    if (screen_create_window_buffers(g_win, 3))
         return -2;
     screen_get_window_property_iv(g_win, SCREEN_PROPERTY_BUFFER_SIZE, size);
     g_sw = size[0];
@@ -1226,9 +1480,22 @@ static const char *FS =
     "uniform sampler2D t_y, t_u, t_v;\n"
     "void main() {\n"
     "  float y = texture2D(t_y, v_uv).r;\n"
-    "  float u = texture2D(t_u, v_uv).r - 0.5;\n"
-    "  float v = texture2D(t_v, v_uv).r - 0.5;\n"
+    "  float u = texture2D(t_u, v_uv).r - 0.501961;\n"
+    "  float v = texture2D(t_v, v_uv).r - 0.501961;\n"
     "  gl_FragColor = vec4(y + 1.402 * v, y - 0.344136 * u - 0.714136 * v, y + 1.772 * u, 1.0);\n"
+    "}\n";
+
+/* H.264 NV12 is limited-range BT.601; UV arrives packed as LUMINANCE_ALPHA.
+ * Neutral 8-bit chroma is 128/255 (0.501961), and a 17/255 luma floor forces
+ * Y <= 17 to exact RGB(0, 0, 0) so 1-LSB encoder noise keeps OLED pixels off. */
+static const char *FS_NV12 =
+    "precision mediump float; varying vec2 v_uv;\n"
+    "uniform sampler2D t_y, t_uv;\n"
+    "void main() {\n"
+    "  float y = max(0.0, (texture2D(t_y, v_uv).r - 0.066667) * 1.169725);\n"
+    "  vec2 uv = texture2D(t_uv, v_uv).ra - 0.501961;\n"
+    "  vec3 rgb = vec3(y + 1.596027 * uv.y, y - 0.391762 * uv.x - 0.812968 * uv.y, y + 2.017232 * uv.x);\n"
+    "  gl_FragColor = vec4(rgb * step(0.0001, y), 1.0);\n"
     "}\n";
 
 static GLuint compile(GLenum type, const char *src)
@@ -1259,6 +1526,15 @@ static void yuv_setup(void)
     glUniform1i(glGetUniformLocation(g_prog, "t_y"), 0);
     glUniform1i(glGetUniformLocation(g_prog, "t_u"), 1);
     glUniform1i(glGetUniformLocation(g_prog, "t_v"), 2);
+    g_prog_nv12 = glCreateProgram();
+    glAttachShader(g_prog_nv12, compile(GL_VERTEX_SHADER, VS));
+    glAttachShader(g_prog_nv12, compile(GL_FRAGMENT_SHADER, FS_NV12));
+    glBindAttribLocation(g_prog_nv12, 0, "a_pos");
+    glBindAttribLocation(g_prog_nv12, 1, "a_uv");
+    glLinkProgram(g_prog_nv12);
+    glUseProgram(g_prog_nv12);
+    glUniform1i(glGetUniformLocation(g_prog_nv12, "t_y"), 0);
+    glUniform1i(glGetUniformLocation(g_prog_nv12, "t_uv"), 1);
     glGenTextures(3, g_tex);
     for (i = 0; i < 3; i++) {
         glActiveTexture(GL_TEXTURE0 + i);
@@ -1273,7 +1549,26 @@ static void yuv_setup(void)
 
 static void yuv_upload(const yuv_t *f)
 {
-    if (f->pw != g_tex_w || f->ph != g_tex_h) {
+    int realloc_tex = (f->nv12 != g_tex_nv12 || f->pw != g_tex_w || f->ph != g_tex_h);
+    if (f->nv12) {
+        if (realloc_tex) {
+            glActiveTexture(GL_TEXTURE0);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, f->pw, f->ph, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, f->y);
+            glActiveTexture(GL_TEXTURE1);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE_ALPHA, f->cw, f->ch, 0, GL_LUMINANCE_ALPHA,
+                         GL_UNSIGNED_BYTE, f->u);
+        } else {
+            glActiveTexture(GL_TEXTURE0);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, f->pw, f->ph, GL_LUMINANCE, GL_UNSIGNED_BYTE, f->y);
+            glActiveTexture(GL_TEXTURE1);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, f->cw, f->ch, GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, f->u);
+        }
+        g_tex_w = f->pw;
+        g_tex_h = f->ph;
+        g_tex_nv12 = 1;
+        return;
+    }
+    if (realloc_tex) {
         glActiveTexture(GL_TEXTURE0);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, f->pw, f->ph, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, f->y);
         glActiveTexture(GL_TEXTURE1);
@@ -1282,6 +1577,7 @@ static void yuv_upload(const yuv_t *f)
         glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, f->cw, f->ch, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, f->v);
         g_tex_w = f->pw;
         g_tex_h = f->ph;
+        g_tex_nv12 = 0;
         return;
     }
     glActiveTexture(GL_TEXTURE0);
@@ -1320,7 +1616,7 @@ static void draw(const yuv_t *f, int have_frame)
         quad[4] = hw;  quad[5] = -hh; quad[6] = us; quad[7] = vs;
         quad[8] = -hw; quad[9] = hh;  quad[10] = 0; quad[11] = 0;
         quad[12] = hw; quad[13] = hh; quad[14] = us; quad[15] = 0;
-        glUseProgram(g_prog);
+        glUseProgram(f->nv12 ? g_prog_nv12 : g_prog);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, quad);
         glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, quad + 2);
         glEnableVertexAttribArray(0);
@@ -1964,7 +2260,7 @@ int main(int argc, char **argv)
     int have_frame = 0, rc, drawn_look = -1;
     int up_touch = 0, up_tx = 0, up_ty = 0, up_touch2 = 0, up_tx2 = 0, up_ty2 = 0; /* the last INPUT sent */
     double up_sent = 0;
-    double t_stats, t_tick;
+    double t_stats, t_tick, last_shown_ms = 0;
     (void)argc;
     (void)argv;
 
@@ -1972,10 +2268,14 @@ int main(int argc, char **argv)
     g_log = fopen("data/client.log", "w");
     g_paired = read_config() == 0;
     snprintf(g_route, sizeof g_route, LOBBY_ROUTE);
-    logmsg("StreamAnd client, %s, route %s\n", g_paired ? g_conf.host : "not paired", g_route);
+    g_h264_ok = omx_h264_available();
+    logmsg("StreamAnd client, %s, route %s, h264 %s\n",
+           g_paired ? g_conf.host : "not paired", g_route, g_h264_ok ? "omx" : "off");
     memset(&frame, 0, sizeof frame);
 
     bps_initialize();
+    g_main_chid = bps_channel_get_active();
+    g_frame_domain = bps_register_domain();
     navigator_request_events(0);
     dialog_request_events(0);
     rc = gl_init();
@@ -1986,7 +2286,8 @@ int main(int argc, char **argv)
     yuv_setup();
     menubar_init(g_sw, g_sh);
 
-    dbox.ready = dbox.busy = -1;
+    dbox.q_rd = dbox.q_n = dbox.woke = 0;
+    dbox.busy = dbox.writing = -1;
     if (g_paired)
         start_service(); /* in case it is not running (it also starts at boot) */
     else
@@ -1999,31 +2300,40 @@ int main(int argc, char **argv)
     t_stats = t_tick = now_ms();
     while (!g_quit) {
         bps_event_t *ev = NULL;
-        int r, look, wait;
+        int r, look, wait, has_frame, did_draw = 0;
         unsigned char in[16];
-        double t = now_ms();
+        double t = now_ms(), t_draw = 0;
 
         /*
          * Battery (2026-10-13): no redraw at a fixed 60 Hz any more. The loop
          * ticks at 60 Hz for the input snapshot, sleeping in bps_get_event
-         * (keys and touch still wake it at once), and draws only when
-         * something changed: a new frame or the connection colour. In the
+         * (keys, touch, and decoded frames wake it at once), and draws only
+         * when something changed: a new frame or the connection colour. In the
          * background it neither draws nor sends.
          */
         pairing_step();
         menu_step();
         files_step(g_group, g_dialog != 0);
-        t_tick += 1000.0 / 60;
-        if (!g_active || t_tick < t - 50)
-            t_tick = t; /* in the background or after a stall */
+        pthread_mutex_lock(&dbox.m);
+        has_frame = dbox.q_n > 0;
+        if (!has_frame)
+            dbox.woke = 0;
+        pthread_mutex_unlock(&dbox.m);
         /* background: sleep until an event (a wait of 0 here would spin at
          * 100% CPU while minimised or locked) */
-        if (g_active) {
+        if (!g_active) {
+            wait = -1;
+            t_tick = t;
+        } else if (has_frame || g_redraw || menubar_moving()) {
+            wait = 0;
+            t_tick = t;
+        } else {
+            if (t_tick < t || t_tick > t + 1000.0 / 60)
+                t_tick = t + 1000.0 / 60;
             wait = (int)(t_tick - t);
             if (wait < 0)
                 wait = 0;
-        } else
-            wait = -1;
+        }
         if (bps_get_event(&ev, wait) == BPS_SUCCESS)
             while (ev) {
                 if (bps_event_get_domain(ev) == screen_get_domain())
@@ -2075,21 +2385,25 @@ int main(int argc, char **argv)
         }
 
         pthread_mutex_lock(&dbox.m);
-        r = dbox.ready;
-        if (r >= 0) {
-            dbox.ready = -1;
-            dbox.busy = r;
-        }
+        r = dbox_pop_slot();
         pthread_mutex_unlock(&dbox.m);
         if (r >= 0) {
             if (g_active) {
+                t_draw = now_ms();
                 yuv_upload(&dbox.buf[r]); /* GL copies the planes here */
+                did_draw = 1;
                 frame = dbox.buf[r];
                 have_frame = 1;
                 g_shown_screen = dbox.screen[r];
                 g_shown_w = frame.w;
                 g_shown_h = frame.h;
                 st.frames_shown++;
+                if (last_shown_ms > 0) {
+                    double gap = t_draw - last_shown_ms;
+                    if (gap <= 250.0 && gap > st.frame_gap_max_ms)
+                        st.frame_gap_max_ms = gap;
+                }
+                last_shown_ms = t_draw;
                 g_redraw = 1;
             }
             pthread_mutex_lock(&dbox.m);
@@ -2102,31 +2416,43 @@ int main(int argc, char **argv)
         if (menubar_moving())
             g_redraw = 1; /* the menu bar slides: every tick */
         if (g_active && (g_redraw || look != drawn_look)) {
+            if (!did_draw)
+                t_draw = now_ms();
             draw(&frame, have_frame);
             applist_draw();
             menubar_draw();
             eglSwapBuffers(g_dpy, g_surf);
+            did_draw = 1;
             g_redraw = 0;
             drawn_look = look;
+        }
+        if (did_draw) {
+            double dt = now_ms() - t_draw;
+            st.draw_ms_sum += dt;
+            st.draw_n++;
+            if (dt > st.draw_ms_max)
+                st.draw_ms_max = dt;
         }
 
         if (now_ms() - t_stats >= 10000) {
             double s = (now_ms() - t_stats) / 1000;
             pthread_mutex_lock(&ring.m);
-            logmsg("rx %.1f/s shown %.1f/s replaced %u | decode %.2f ms | audio %.1f pkt/s "
+            logmsg("rx %.1f/s shown %.1f/s replaced %u | decode %.2f ms draw %.1f/%.1f ms gap %.1f ms | audio %.1f pkt/s "
                    "interval %.1f/%.1f ms >40 %u ring %u B gaps %u trims %u speed %+.2f%%\n",
                    st.frames_rx / s, st.frames_shown / s, st.frames_replaced,
-                   st.frames_decoded ? st.decode_ms / st.frames_decoded : 0, st.audio_pkts / s,
+                   st.frames_decoded ? st.decode_ms / st.frames_decoded : 0,
+                   st.draw_n ? st.draw_ms_sum / st.draw_n : 0, st.draw_ms_max, st.frame_gap_max_ms,
+                   st.audio_pkts / s,
                    st.audio_intervals ? st.audio_interval_sum_ms / st.audio_intervals : 0,
                    st.audio_interval_max_ms, st.audio_over40_ms, (unsigned)ring.fill,
                    st.underruns, st.trims, st.ratio_n ? (st.ratio_sum / st.ratio_n - 1) * 100 : 0.0);
             pthread_mutex_unlock(&ring.m);
             st.frames_rx = st.frames_decoded = st.frames_shown = st.frames_replaced = st.audio_pkts = 0;
-            st.underruns = st.trims = st.ratio_n = 0;
+            st.underruns = st.trims = st.ratio_n = st.draw_n = 0;
             st.audio_interval_sum_ms = st.audio_interval_max_ms = 0;
             st.audio_intervals = st.audio_over40_ms = 0;
             st.ratio_sum = 0;
-            st.decode_ms = 0;
+            st.decode_ms = st.draw_ms_sum = st.draw_ms_max = st.frame_gap_max_ms = 0;
             t_stats = now_ms();
         }
     }

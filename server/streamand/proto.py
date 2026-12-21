@@ -44,6 +44,8 @@ CAP_COMPOSITE = 4  # FRAME screen 5 (a row move plus several regions)
 CAP_ODD_MOVE = 8   # ... with an odd dy
 CAP_OPUS = 16      # AUDIO_OPUS instead of PCM AUDIO
 CAP_FILES = 32     # the phone takes FILE_OFFER (the device's downloads)
+CAP_FRAME_PART = 64  # interleave audio between chunks of large FRAME messages
+CAP_H264 = 128     # FRAME screen 6: one H.264 Annex-B access unit
 
 # NAV
 NAV_BACK, NAV_HOME, NAV_APP = 1, 2, 3

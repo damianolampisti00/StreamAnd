@@ -25,6 +25,7 @@ id_rsa*
 
 # third-party downloads
 deps/
+client/third_party/omxil/
 *.apk
 scrcpy-server*
 opus-*/

@@ -23,6 +23,23 @@ from aiohttp import WSMsgType, web
 from .config import BRIDGE_PORT, LOCAL_PORT, REMOTE_TOKEN, log, private_file
 
 
+FAIL_LIMIT, FAIL_WINDOW = 5, 60  # refusals per peer IP before returning 429
+_fails = {}
+
+
+def note_failure(addr):
+    _fails.setdefault(addr, []).append(time.monotonic())
+
+
+def too_many_failures(addr):
+    now = time.monotonic()
+    for a in list(_fails):
+        _fails[a] = [t for t in _fails[a] if t > now - FAIL_WINDOW]
+        if not _fails[a]:
+            del _fails[a]
+    return len(_fails.get(addr, ())) >= FAIL_LIMIT
+
+
 def load_token():
     try:
         with open(REMOTE_TOKEN) as f:
@@ -43,9 +60,13 @@ def make_app(token, hub_port):
     # reconnecting is now replaced by the Android service, as on the LAN.)
 
     async def handle(request):
-        peer = request.headers.get('CF-Connecting-IP') or request.remote
+        peer = request.headers.get('CF-Connecting-IP') or request.remote or '?'
+        if too_many_failures(peer):
+            log('blocked', peer)
+            return web.Response(status=429, text='too many requests\n')
         auth = request.headers.get('Authorization', '').encode()
         if not hmac.compare_digest(auth, b'Bearer ' + token):
+            note_failure(peer)
             log('rejected', peer)
             await asyncio.sleep(1)  # slows down guessing
             return web.Response(status=401, text='unauthorized\n')

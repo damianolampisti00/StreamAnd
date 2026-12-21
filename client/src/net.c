@@ -21,7 +21,9 @@
  * g_send_lock. Readers wait for data in select() without the lock and read
  * with a 2 ms timeout, so a send never waits behind a read.
  */
+#include <bps/netstatus.h>
 #include "net.h"
+#include "net_route.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -154,6 +156,8 @@ int read_config(void)
 #define FIELD(name) else if (!strcmp(line, #name)) snprintf(g_conf.name, sizeof g_conf.name, "%s", v)
         if (!strcmp(line, "port"))
             g_conf.port = atoi(v) > 0 ? atoi(v) : 3970;
+        else if (!strcmp(line, "ping_remote"))
+            g_conf.ping_remote = atoi(v);
         FIELD(host);
         FIELD(remote);
         FIELD(token);
@@ -174,6 +178,8 @@ int write_config(void)
         return -1;
     fprintf(f, "host=%s\nport=%d\nremote=%s\ntoken=%s\nkeyid=%s\nhubkey=%s\npin=%s\nprofile=%s\n", g_conf.host,
             g_conf.port, g_conf.remote, g_conf.token, g_conf.keyid, g_conf.hubkey, g_conf.pin, g_conf.profile);
+    if (g_conf.ping_remote > 0)
+        fprintf(f, "ping_remote=%d\n", g_conf.ping_remote);
     if (fclose(f))
         return -1;
     return rename(CONF_PATH ".new", CONF_PATH);
@@ -773,17 +779,51 @@ static int auth2(void)
     return rc;
 }
 
+static char g_last_net_key[128];
+static int g_last_remote = -1;
+
+static void current_net_info(char *key, size_t keylen, int *is_cellular)
+{
+    netstatus_interface_details_t *d = NULL;
+    netstatus_interface_type_t t;
+    const char *name, *ip, *gw;
+    key[0] = 0;
+    *is_cellular = 0;
+    if (netstatus_get_interface_details(NULL, &d) != BPS_SUCCESS || !d)
+        return;
+    t = netstatus_interface_get_type(d);
+    *is_cellular = (t == NETSTATUS_INTERFACE_TYPE_CELLULAR || t == NETSTATUS_INTERFACE_TYPE_BLUETOOTH_DUN);
+    name = netstatus_interface_get_name(d);
+    ip = netstatus_interface_get_num_ip_addresses(d) > 0 ? netstatus_interface_get_ip_address(d, 0) : "";
+    gw = netstatus_interface_get_num_ip_gateways(d) > 0 ? netstatus_interface_get_ip_gateway(d, 0) : "";
+    snprintf(key, keylen, "%s|%s|%s", name ? name : "", ip ? ip : "", gw ? gw : "");
+    netstatus_free_interface_details(&d);
+}
+
 int connect_server(const char *route)
 {
-    int rc;
+    char net_key[128];
+    int is_cellular = 0, prefer_remote, rc;
     memset(&cn, 0, sizeof cn);
     cn.net.fd = -1;
-    if (g_conf.host[0] && connect_lan(g_conf.host, g_conf.port, 800, 1) == 0)
-        g_remote_mode = 0;
-    else if (g_conf.remote[0] && connect_remote() == 0)
-        g_remote_mode = 1;
-    else
-        return -1;
+    current_net_info(net_key, sizeof net_key, &is_cellular);
+    prefer_remote = streamand_prefer_remote(g_conf.host, g_conf.remote, is_cellular,
+                                            net_key, g_last_net_key, g_last_remote);
+    if (prefer_remote) {
+        if (connect_remote() == 0)
+            g_remote_mode = 1;
+        else if (g_conf.host[0] && connect_lan(g_conf.host, g_conf.port, 800, 1) == 0)
+            g_remote_mode = 0;
+        else
+            return -1;
+    } else {
+        if (g_conf.host[0] && connect_lan(g_conf.host, g_conf.port, 800, 1) == 0)
+            g_remote_mode = 0;
+        else if (g_conf.remote[0] && connect_remote() == 0)
+            g_remote_mode = 1;
+        else
+            return -1;
+    }
     pthread_mutex_lock(&g_send_lock);
     g_fd = cn.net.fd;
     pthread_mutex_unlock(&g_send_lock);
@@ -791,6 +831,8 @@ int connect_server(const char *route)
         conn_close();
         return rc;
     }
+    snprintf(g_last_net_key, sizeof g_last_net_key, "%s", net_key);
+    g_last_remote = g_remote_mode;
     send_msg(MSG_ROUTE, (const unsigned char *)route, strlen(route));
     logmsg("connected to %s, route %s\n", g_remote_mode ? "the tunnel" : g_conf.host, route);
     return 0;

@@ -36,10 +36,34 @@
 #include "net.h"
 
 #define PING_LAN_MS (270 * 1000)
-#define PING_REMOTE_MS (50 * 1000)
+#define PING_REMOTE_MS (80 * 1000)
 #define PONG_WAIT_MS (30 * 1000)
 #define SEQ_PATH "data/notify.seq"
 #define OPEN_TARGET "io.github.damianolampisti00.streamand.open"
+
+static int remote_ping_ms(void)
+{
+    if (g_conf.ping_remote >= 30 && g_conf.ping_remote <= 1800)
+        return g_conf.ping_remote * 1000;
+    return PING_REMOTE_MS;
+}
+
+/* Align pings to Unix-epoch multiples of interval_ms so concurrent
+ * background services share one cellular RRC window instead of waking
+ * separately. */
+static double next_aligned_ms(int interval_ms)
+{
+    struct timespec rt;
+    int64_t epoch_ms;
+    int delay;
+    if (clock_gettime(CLOCK_REALTIME, &rt) != 0)
+        return now_ms() + interval_ms;
+    epoch_ms = (int64_t)rt.tv_sec * 1000 + rt.tv_nsec / 1000000;
+    delay = interval_ms - (int)(epoch_ms % interval_ms);
+    if (delay < 5000)
+        delay += interval_ms;
+    return now_ms() + delay;
+}
 
 static pthread_mutex_t g_m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_c = PTHREAD_COND_INITIALIZER;
@@ -161,8 +185,8 @@ static void *net_thread(void *arg)
         seq = load_seq();
         put_u32(ack, seq);
         send_msg(MSG_NOTIFY_ACK, ack, 4); /* resend what came after this */
-        interval = g_remote_mode ? PING_REMOTE_MS : PING_LAN_MS;
-        ping_at = now_ms() + interval;
+        interval = g_remote_mode ? remote_ping_ms() : PING_LAN_MS;
+        ping_at = next_aligned_ms(interval);
         logmsg("listening (last %u, ping every %d s)\n", (unsigned)seq, interval / 1000);
         while (!g_quit) {
             double now = now_ms(), wake = pong_due ? pong_due : ping_at;
@@ -180,12 +204,12 @@ static void *net_thread(void *arg)
             }
             if (type == MSG_PONG) {
                 pong_due = 0;
-                ping_at = now_ms() + interval;
+                ping_at = next_aligned_ms(interval);
             } else if (type == MSG_NOTIFY && len > 4) {
                 seq = get_u32(body);
                 show((const char *)body + 4);
                 save_seq(seq);
-                ping_at = now_ms() + interval; /* traffic proves the link: no ping needed yet */
+                ping_at = next_aligned_ms(interval); /* traffic proves the link: no ping needed yet */
             } else if (type == MSG_HELLO) {
                 logmsg("the server sent a notice instead: refused?\n");
                 break;

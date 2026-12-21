@@ -2,9 +2,10 @@
 """The picture logic: changed regions, scroll search, the phone's row move."""
 import random
 
+import av
 from PIL import Image, ImageChops
 
-from streamand.android import apply_move, dirty_boxes, find_scroll
+from streamand.android import AUDIO_RATE, apply_move, dirty_boxes, find_scroll, opus_encoder
 
 W = H = 320
 
@@ -68,3 +69,14 @@ def test_no_scroll_when_middle_unchanged():
     y = ref.copy()
     y.paste(noise(W, 16, 2), (0, 0))
     assert find_scroll(y, ref) is None
+
+
+def test_opus_encoder_lowdelay():
+    ctx = opus_encoder(128000)
+    assert ctx.options['application'] == 'lowdelay'
+    frame = av.AudioFrame(format='s16', layout='stereo', samples=960)
+    frame.sample_rate = AUDIO_RATE
+    frame.pts = 0
+    frame.planes[0].update(bytes(960 * 4))
+    packets = ctx.encode(frame)
+    assert packets and all(bytes(p) for p in packets)
