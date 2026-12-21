@@ -356,28 +356,43 @@ class Device:
                 log('restoring after an unclean exit')
                 if not restore_display():  # else its session values would be saved as the originals
                     raise RuntimeError('the device still has an earlier session\'s settings')
-            orig = {}
-            for k in SETTINGS:
-                r = adb('shell', 'settings', 'get', *k)
-                if r.returncode:
-                    raise RuntimeError('settings get: the device does not answer')
-                orig['%s %s' % k] = r.stdout.strip()
-            save_state(STATE, {'serial': SERIAL, 'settings': orig,
-                               'wm': {'size': read_wm('size'), 'density': read_wm('density')}})
+            read_cmds = ['echo "S:%s %s=$(settings get %s %s)"' % (ns, key, ns, key)
+                         for ns, key in SETTINGS]
+            read_cmds += ['echo "W:size"', 'wm size', 'echo "W:density"', 'wm density']
+            r = adb('shell', '\n'.join(read_cmds))
+            if r.returncode:
+                raise RuntimeError('settings get: the device does not answer')
+            orig, wm, section = {}, {'size': None, 'density': None}, None
+            for line in r.stdout.splitlines():
+                if line.startswith('S:') and '=' in line:
+                    k, v = line[2:].split('=', 1)
+                    orig[k] = v.strip()
+                elif line == 'W:size':
+                    section = 'size'
+                elif line == 'W:density':
+                    section = 'density'
+                elif section and line.startswith('Override'):
+                    wm[section] = line.split(':', 1)[1].strip()
+            if len(orig) != len(SETTINGS):
+                raise RuntimeError('settings get: incomplete response')
+            save_state(STATE, {'serial': SERIAL, 'settings': orig, 'wm': wm})
         self.changed = True
-        adb('shell', 'wm', 'size', '%dx%d' % (self.size, self.size))
-        adb('shell', 'wm', 'density', str(self.dpi))
-        adb('shell', 'settings', 'put', 'system', 'font_scale', str(self.font_scale))
-        adb('shell', 'settings', 'put', 'secure', 'show_ime_with_hard_keyboard', '0')
+        write_cmds = []
+        if not self.kept:
+            write_cmds.append('am kill-all')
+        write_cmds += [
+            'wm size %dx%d' % (self.size, self.size),
+            'wm density %d' % self.dpi,
+            'settings put system font_scale %s' % self.font_scale,
+            'settings put secure show_ime_with_hard_keyboard 0',
+        ]
         for ns, key in ANIMATIONS:
-            adb('shell', 'settings', 'put', ns, key, '0')
+            write_cmds.append('settings put %s %s 0' % (ns, key))
         if self.immersive:
-            adb('shell', 'settings', 'put', 'global', 'policy_control', 'immersive.full=*')
+            write_cmds.append('settings put global policy_control immersive.full=*')
+        adb('shell', '\n'.join(write_cmds))
 
     def start(self):
-        r = adb('get-state')
-        if r.stdout.strip() != 'device':
-            raise RuntimeError('no device: ' + (r.stderr.strip() or r.stdout.strip()))
         self.setup_display()
         r = adb('push', SCRCPY_SERVER, DEVICE_JAR)
         if r.returncode:
@@ -410,7 +425,7 @@ class Device:
             s.close()
             if time.time() > end or self.proc.poll() is not None:
                 raise RuntimeError('scrcpy-server did not start')
-            time.sleep(0.2)
+            time.sleep(0.05)
         s.settimeout(None)
         self.video = s
         self.ctrl = socket.create_connection(('127.0.0.1', self.port))
@@ -1583,13 +1598,83 @@ class Service:
     def running(self):
         return self.stream is not None and not self.stream.dead.is_set()
 
+    def _start_audio_async(self, dev, stream):
+        audio = AudioCapture()
+        self.audio = audio  # _stop() will wait for an in-flight start()
+
+        def start_audio():
+            try:
+                audio.start()
+            except Exception as e:
+                log('no audio:', e)
+                audio.stop()
+                with self.lock:
+                    if not stream.dead.is_set() and self.audio is audio:
+                        self.audio = None
+                        dev.start_app(stream.app)
+                return
+
+            def bring_front():
+                with self.lock:
+                    if not stream.dead.is_set() and self.dev is dev:
+                        dev.start_app(stream.app)
+
+            # Serialize the foreground handoff with session stop/switch:
+            # otherwise a late sndcpy startup could reopen an old app.
+            with self.lock:
+                if stream.dead.is_set() or self.audio is not audio:
+                    audio.stop()
+                    return
+                # sndcpy briefly takes the foreground on Android.
+                dev.start_app(stream.app)
+                threading.Thread(target=stream.audio_loop, args=(audio, bring_front), daemon=True).start()
+
+        threading.Thread(target=start_audio, daemon=True).start()
+        return audio
+
     def ensure(self, name, remote=False):
         with self.lock:
             if self.running() and self.prof == name:
                 return self.stream
-            kept = self._stop(restore=False)  # another app's session, or a dead one
-            pick_device(self.a.serial)
             a, p = self.a, self.profiles[name]
+            if self.running():
+                old_p = self.prof_p or {}
+                old_app = old_p.get('app')
+                old_keep = old_p.get('keep_app', False)
+                upd = []
+                if p['dpi'] != old_p.get('dpi'):
+                    upd.append('wm density %d' % p['dpi'])
+                    self.dev.dpi = p['dpi']
+                if p['font_scale'] != old_p.get('font_scale'):
+                    upd.append('settings put system font_scale %s' % p['font_scale'])
+                    self.dev.font_scale = p['font_scale']
+                if upd:
+                    adb('shell', '\n'.join(upd), timeout=5)
+                self.stream.app = p['app']
+                self.stream.title = p['title']
+                self.stream.audio = bool(p['audio'])
+                self.prof, self.prof_p = name, p
+                self.dev.start_app(p['app'], restart=p['restart'])
+                if p['audio'] and self.audio is None:
+                    self._start_audio_async(self.dev, self.stream)
+                elif not p['audio'] and self.audio is not None:
+                    old_audio, self.audio = self.audio, None
+                    threading.Thread(target=old_audio.stop, daemon=True).start()
+                new_app = p['app']
+
+                def cleanup_old():
+                    time.sleep(0.5)
+                    cmds = []
+                    if old_app and old_app != new_app and not old_keep and re.fullmatch(r'[A-Za-z0-9_.]+', old_app):
+                        cmds.append('am kill ' + old_app)
+                    cmds.append('am kill-all')
+                    adb('shell', '\n'.join(cmds), timeout=5)
+
+                threading.Thread(target=cleanup_old, daemon=True).start()
+                log('switching to', p['app'], 'as', p['title'], 'with audio' if p['audio'] else '')
+                return self.stream
+            kept = self._stop(restore=False)  # dead session, if any
+            pick_device(self.a.serial)
             self.prof_p = p
             bitrate = a.bitrate
             dev = Device(a.size, p['dpi'], a.fps, bitrate, p['font_scale'], not a.no_immersive, kept)
@@ -1610,33 +1695,7 @@ class Service:
                 # off the time-to-first-picture path.
                 dev.start_app(p['app'], restart=p['restart'])
                 if p['audio']:
-                    audio = AudioCapture()
-                    self.audio = audio  # _stop() will wait for an in-flight start()
-                    def start_audio():
-                        try:
-                            audio.start()
-                        except Exception as e:
-                            log('no audio:', e)
-                            audio.stop()
-                            with self.lock:
-                                if not stream.dead.is_set():
-                                    dev.start_app(p['app'])
-                            return
-                        def bring_front():
-                            with self.lock:
-                                if not stream.dead.is_set():
-                                    dev.start_app(p['app'])
-                        # Serialize the foreground handoff with session stop:
-                        # otherwise a late sndcpy startup could reopen the app
-                        # after the phone had already disconnected.
-                        with self.lock:
-                            if stream.dead.is_set():
-                                audio.stop()
-                                return
-                            # sndcpy briefly takes the foreground on Android.
-                            dev.start_app(p['app'])
-                            threading.Thread(target=stream.audio_loop, args=(audio, bring_front), daemon=True).start()
-                    threading.Thread(target=start_audio, daemon=True).start()
+                    audio = self._start_audio_async(dev, stream)
                 threading.Thread(target=dev.follow_orientation, args=(stream.dead,), daemon=True).start()
                 if not a.keep_screen_on:
                     dev.display_power(False)
